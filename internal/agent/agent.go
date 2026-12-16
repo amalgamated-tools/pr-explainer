@@ -44,6 +44,9 @@ type Env struct {
 	// Gateway, when set, serves non-Claude models through gollm's
 	// OpenAI-style endpoints.
 	Gateway *Gateway
+	// Check, when set, runs before each model call; an error stops the
+	// run (e.g. the PR was closed or got a newer push).
+	Check func(ctx context.Context) error
 
 	mu    sync.Mutex
 	Usage Usage
@@ -194,6 +197,9 @@ func (e *Env) loop(ctx context.Context, system, user string, effort anthropic.Be
 		maxTurns = 30
 	}
 	for turn := 1; ; turn++ {
+		if err := e.check(ctx); err != nil {
+			return err
+		}
 		msg, err := e.call(ctx, params)
 		if err != nil {
 			return err
@@ -362,4 +368,11 @@ func (e *Env) withFallbacks(p *anthropic.BetaMessageNewParams) {
 	}
 	p.Fallbacks = anthropic.BetaFallbacksParamOfDefault()
 	p.Betas = append(p.Betas, anthropic.AnthropicBetaServerSideFallback2026_07_01)
+}
+
+func (e *Env) check(ctx context.Context) error {
+	if e.Check == nil {
+		return nil
+	}
+	return e.Check(ctx)
 }

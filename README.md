@@ -83,14 +83,15 @@ render services create --type web_service --name pr-explainer-webhook --runtime 
 In `.env`, for the workflow, put the PEM on one line with literal `\n` between lines. Then put the service URL plus `/webhook` in the GitHub App and activate it.
 
 ## Knobs
-`DEBOUNCE_SECONDS` (default 90), `WRITER_MODEL` (default `claude-opus-5-5`), `CRITIC_MODEL` (default `claude-sonnet-5-5`). 
+`FIRST_DEBOUNCE_SECONDS` (default 0: a PR with no explanation yet is explained right away), `DEBOUNCE_SECONDS` (default 300: the wait after later pushes), `WRITER_MODEL` (default `claude-opus-5-5`), `CRITIC_MODEL` (default `claude-sonnet-5-5`). 
 
 **gollm gateway.** Set `LLM_GATEWAY_BASE_URL` (e.g. `https://llm-gateway.example.com/v1`), `LLM_GATEWAY_API_KEY` and, if needed, `LLM_GATEWAY_PROXY` (e.g. `http://tailscale-proxy-va:1056`) to send Claude requests through [gollm](https://github.com/amalgamated-tools/gollm) instead of the Anthropic API. Defaults become `claude-opus-5.5` and `claude-sonnet-5.5`. gollm rejects the server-side `fallbacks` field, so it's left out, and the comment shows no dollar cost because Copilot bills per request. Claude models use gollm's `/v1/messages`; any other model in its catalog (`/v1/models`) goes through the endpoint the catalog lists for it: `/v1/responses` (GPT-5/6, Grok, MAI-code) or `/v1/chat/completions` (Gemini, GPT-4.x), e.g. `WRITER_MODEL=gpt-6.3-astra`. The proxy is a private service in Virginia, so the workflow must run in Virginia too (sandboxes stay in Oregon, the only sandbox region).
 
 Bump `agent.PromptVersion` after changing prompts; that changes the diff hash, so old PRs get re-explained.
 
 ## Known limits
-- The Go workflow SDK has no durable sleep, so the debounce wait is a plain sleep inside the task (about 90 s of task compute per push).
+- The Go workflow SDK has no durable sleep, so the wait is a plain sleep inside the task (up to 5 minutes of task compute per push).
+- Before every step (and at most every 20 s inside the model loops) a run re-reads the PR and stops if it was closed, merged or pushed to again. On close the webhook service also clears the "updating" banner. Bot-authored PRs are dropped by the webhook service before a task starts.
 - GitHub won't return diffs for very large PRs (over about 300 files or 20k lines); those runs fail with an error note in the comment.
 - Repos over 300 MB are refused. Each run downloads two tarballs.
 - Linked issues come from the PR body (`Fixes #N`, `#N`, issue URLs), not GitHub's linked-issue sidebar.

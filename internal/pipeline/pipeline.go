@@ -33,9 +33,12 @@ type Config struct {
 	Render      *render.Client
 	WriterModel string
 	CriticModel string
-	Debounce    time.Duration
-	Post        bool // false: dry run, print only
-	IncludeBots bool // explain PRs opened by bots (dependabot etc.)
+	Debounce    time.Duration // wait before explaining a push to an already-explained PR
+	// FirstDebounce is the wait when the PR has no explanation yet, so the
+	// first comment arrives fast; later pushes wait the longer Debounce.
+	FirstDebounce time.Duration
+	Post          bool // false: dry run, print only
+	IncludeBots   bool // explain PRs opened by bots (dependabot etc.)
 	// Gateway is true when requests go to an Anthropic-compatible gateway
 	// (gollm) instead of the Anthropic API: no fallbacks field, and no
 	// per-token cost in the comment.
@@ -64,24 +67,19 @@ func ConfigFromEnv() (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("render client: %w", err)
 	}
-	debounce := 90 * time.Second
-	if v := os.Getenv("DEBOUNCE_SECONDS"); v != "" {
-		var s int
-		fmt.Sscanf(v, "%d", &s)
-		debounce = time.Duration(s) * time.Second
-	}
 	return Config{
-		App:         app,
-		Anthropic:   llm,
-		Gateway:     gateway,
-		GW:          gw,
-		Render:      rc,
-		WriterModel: envOr("WRITER_MODEL", writer),
-		CriticModel: envOr("CRITIC_MODEL", critic),
-		Debounce:    debounce,
-		Post:        true,
-		MaxRepoMB:   300,
-		Logf:        log.Printf,
+		App:           app,
+		Anthropic:     llm,
+		Gateway:       gateway,
+		GW:            gw,
+		Render:        rc,
+		WriterModel:   envOr("WRITER_MODEL", writer),
+		CriticModel:   envOr("CRITIC_MODEL", critic),
+		Debounce:      envSeconds("DEBOUNCE_SECONDS", 300),
+		FirstDebounce: envSeconds("FIRST_DEBOUNCE_SECONDS", 0),
+		Post:          true,
+		MaxRepoMB:     300,
+		Logf:          log.Printf,
 	}, nil
 }
 
@@ -151,7 +149,31 @@ type Result struct {
 	Markdown string  `json:"-"`
 }
 
+// stop ends a run early without it counting as a failure.
+type stop struct{ status, reason string }
+
+func (s *stop) Error() string { return s.status + ": " + s.reason }
+
+// Run explains one PR head. Before every step it re-checks the PR and stops
+// if the PR was closed or merged, or got a newer push.
 func Run(ctx context.Context, cfg Config, req Request) (Result, error) {
+	var env *agent.Env
+	res, err := run(ctx, cfg, req, &env)
+	var s *stop
+	if errors.As(err, &s) {
+		r := Result{Status: s.status, Reason: s.reason, SHA: req.SHA}
+		if env != nil {
+			r.CostUSD = env.Usage.CostUSD()
+		}
+		if cfg.Logf != nil {
+			cfg.Logf("%s: %s", s.status, s.reason)
+		}
+		return r, nil
+	}
+	return res, err
+}
+
+func run(ctx context.Context, cfg Config, req Request, envOut **agent.Env) (Result, error) {
 	logf := cfg.Logf
 	if logf == nil {
 		logf = func(string, ...any) {}
@@ -161,12 +183,38 @@ func Run(ctx context.Context, cfg Config, req Request) (Result, error) {
 		return Result{}, err
 	}
 
-	// 1. Wait for pushes to stop. Each push starts its own run; only the run
-	//    for the latest head survives this check.
-	if cfg.Debounce > 0 && req.SHA != "" {
-		logf("waiting %s for more pushes", cfg.Debounce)
+	// gate re-reads the PR and returns a *stop if it's closed or has moved
+	// past req.SHA. It's cheap (one API call) and runs between every step.
+	gate := func(ctx context.Context, step string) error {
+		pr, err := repo.PR(ctx, req.Number)
+		if err != nil {
+			return nil // don't abandon a run over a transient read error
+		}
+		if pr.GetState() != "open" {
+			what := "closed"
+			if pr.GetMerged() {
+				what = "merged"
+			}
+			clearBanner(ctx, cfg, repo, req.Number)
+			return &stop{"skipped", fmt.Sprintf("PR was %s (checked before %s)", what, step)}
+		}
+		if h := pr.GetHead().GetSHA(); req.SHA != "" && h != req.SHA {
+			return &stop{"superseded", fmt.Sprintf("a newer push (%s) arrived before %s", short(h), step)}
+		}
+		return nil
+	}
+
+	// 1. Wait for pushes to stop. A PR with no explanation yet gets its
+	//    first comment fast; later pushes wait longer, since each push
+	//    starts a run and only the latest survives.
+	wait := cfg.Debounce
+	if prior, err := repo.FindComment(ctx, req.Number); err == nil && prior == nil {
+		wait = cfg.FirstDebounce
+	}
+	if wait > 0 && req.SHA != "" {
+		logf("waiting %s for more pushes", wait)
 		select {
-		case <-time.After(cfg.Debounce):
+		case <-time.After(wait):
 		case <-ctx.Done():
 			return Result{}, ctx.Err()
 		}
@@ -218,6 +266,9 @@ func Run(ctx context.Context, cfg Config, req Request) (Result, error) {
 	}
 
 	// 3. Prepare inputs (tokens stay in this process).
+	if err := gate(ctx, "downloading"); err != nil {
+		return Result{}, err
+	}
 	base := pr.GetBase().GetSHA()
 	mergeBase, err := repo.MergeBase(ctx, base, head)
 	if err != nil || mergeBase == "" {
@@ -252,6 +303,9 @@ func Run(ctx context.Context, cfg Config, req Request) (Result, error) {
 	}
 
 	// 4. Sandbox + agent.
+	if err := gate(ctx, "creating the sandbox"); err != nil {
+		return Result{}, err
+	}
 	t0 := time.Now()
 	name := fmt.Sprintf("pr-explainer-%s-%d", strings.ReplaceAll(req.Repo, "/", "-"), req.Number)
 	if len(name) > 64 { // API limit
@@ -276,7 +330,9 @@ func Run(ctx context.Context, cfg Config, req Request) (Result, error) {
 	env := &agent.Env{
 		Client: cfg.Anthropic, WriterModel: cfg.WriterModel, CriticModel: cfg.CriticModel,
 		Box: box, Repo: repo, Logf: logf, NoFallbacks: cfg.Gateway, Gateway: cfg.GW,
+		Check: throttle(20*time.Second, func(ctx context.Context) error { return gate(ctx, "the next model call") }),
 	}
+	*envOut = env
 	in := agent.Input{
 		Repo: req.Repo, Number: req.Number, Title: pr.GetTitle(), Author: pr.GetUser().GetLogin(),
 		Description: pr.GetBody(), LinkedIssues: linked, SkippedFiles: skipped,
@@ -289,15 +345,25 @@ func Run(ctx context.Context, cfg Config, req Request) (Result, error) {
 	}
 
 	// 5. Verify: code checks, critic, one revision, critic again.
+	if err := gate(ctx, "the critic"); err != nil {
+		return Result{}, err
+	}
 	stats, err := check(ctx, env, ex, files)
 	if err != nil {
 		return Result{}, err
 	}
 	if len(stats.flags) > 0 {
 		logf("critic flagged %d of %d claims; revising", len(stats.flags), stats.claims)
+		if err := gate(ctx, "revising"); err != nil {
+			return Result{}, err
+		}
 		revised, err := env.Revise(ctx, ex, stats.flags)
 		if err == nil {
 			err = usableRevision(ex, revised)
+		}
+		var s *stop
+		if errors.As(err, &s) {
+			return Result{}, err
 		}
 		if err != nil {
 			// A failed or gutted revision must not replace a good draft:
@@ -312,6 +378,9 @@ func Run(ctx context.Context, cfg Config, req Request) (Result, error) {
 			stats.removed += len(stats.flags)
 			stats.corrected = 0
 		} else {
+			if err := gate(ctx, "the second critic pass"); err != nil {
+				return Result{}, err
+			}
 			second, err := check(ctx, env, revised, files)
 			if err != nil {
 				return Result{}, err
@@ -339,10 +408,10 @@ func Run(ctx context.Context, cfg Config, req Request) (Result, error) {
 	})
 	res := Result{Status: "printed", SHA: head, CostUSD: env.Usage.CostUSD(), Markdown: md}
 	if cfg.Post {
-		// Re-check the head: if someone pushed while we worked, don't
-		// overwrite the "updating" banner with a stale explanation.
-		if pr2, err := repo.PR(ctx, req.Number); err == nil && pr2.GetHead().GetSHA() != head {
-			return Result{Status: "superseded", Reason: "head moved during the run", SHA: head, CostUSD: res.CostUSD}, nil
+		// Don't overwrite a newer "updating" banner with a stale
+		// explanation, or comment on a PR that was closed meanwhile.
+		if err := gate(ctx, "posting"); err != nil {
+			return Result{}, err
 		}
 		existing, _ = repo.FindComment(ctx, req.Number)
 		if err := repo.UpsertComment(ctx, req.Number, existing, md); err != nil {
@@ -470,4 +539,41 @@ func usableRevision(draft, revised *agent.Explanation) error {
 		return fmt.Errorf("kept %d of %d claims", r, d)
 	}
 	return nil
+}
+
+// throttle calls f at most once per interval; in between it reports the
+// last result.
+func throttle(every time.Duration, f func(context.Context) error) func(context.Context) error {
+	var last time.Time
+	var lastErr error
+	return func(ctx context.Context) error {
+		if lastErr == nil && time.Since(last) < every {
+			return nil
+		}
+		last, lastErr = time.Now(), f(ctx)
+		return lastErr
+	}
+}
+
+// clearBanner removes the "updating" line from the explanation, e.g. once
+// the PR is closed and no update is coming.
+func clearBanner(ctx context.Context, cfg Config, repo *gh.Repo, number int) {
+	if !cfg.Post {
+		return
+	}
+	c, err := repo.FindComment(ctx, number)
+	if err != nil || c == nil {
+		return
+	}
+	if body := gh.WithStatus(c.Body, ""); body != c.Body {
+		_ = repo.UpsertComment(ctx, number, c, body)
+	}
+}
+
+func envSeconds(k string, def int) time.Duration {
+	s := def
+	if v := os.Getenv(k); v != "" {
+		fmt.Sscanf(v, "%d", &s)
+	}
+	return time.Duration(s) * time.Second
 }

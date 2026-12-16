@@ -205,6 +205,9 @@ func (e *Env) responsesLoop(ctx context.Context, model, system, user string, sch
 	input := []any{map[string]any{"role": "user", "content": user}}
 	useSchema := true
 	for turn := 1; ; turn++ {
+		if err := e.check(ctx); err != nil {
+			return err
+		}
 		body := map[string]any{
 			"model": model, "instructions": system, "input": input,
 			"max_output_tokens": 32000, "store": false,
@@ -305,6 +308,9 @@ func (e *Env) chatLoop(ctx context.Context, model, system, user string, schema m
 	msgs := []map[string]any{{"role": "system", "content": system}, {"role": "user", "content": user}}
 	useSchema := true
 	for turn := 1; ; turn++ {
+		if err := e.check(ctx); err != nil {
+			return err
+		}
 		body := map[string]any{"model": model, "messages": msgs, "max_tokens": 32000}
 		if len(tools) > 0 {
 			body["tools"] = tools

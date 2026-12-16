@@ -68,16 +68,29 @@ func (s *server) webhook(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	switch pe.GetAction() {
-	case "opened", "synchronize", "reopened", "ready_for_review":
-	default:
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
 	repo := pe.GetRepo().GetFullName()
 	num := pe.GetNumber()
 	sha := pe.GetPullRequest().GetHead().GetSHA()
 	inst := pe.GetInstallation().GetID()
+	switch pe.GetAction() {
+	case "opened", "synchronize", "reopened", "ready_for_review":
+	case "closed":
+		// A run in progress stops at its next step check; clear the
+		// "updating" banner now, since no update is coming.
+		log.Printf("%s#%d: closed (merged=%v)", repo, num, pe.GetPullRequest().GetMerged())
+		w.WriteHeader(http.StatusNoContent)
+		go s.clearStatus(repo, num, inst)
+		return
+	default:
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	// Bot PRs (dependabot etc.) are skipped here, before a task starts.
+	if pe.GetPullRequest().GetUser().GetType() == "Bot" {
+		log.Printf("%s#%d@%.7s: %s by bot %s, skipped", repo, num, sha, pe.GetAction(), pe.GetPullRequest().GetUser().GetLogin())
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 
 	// Start the run with an idempotency key, so GitHub redelivering the same
 	// event doesn't start a second run.
@@ -121,4 +134,22 @@ func envOr(k, def string) string {
 		return v
 	}
 	return def
+}
+
+func (s *server) clearStatus(repoName string, num int, inst int64) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	repo, err := s.app.Repo(inst, repoName)
+	if err != nil {
+		return
+	}
+	c, err := repo.FindComment(ctx, num)
+	if err != nil || c == nil {
+		return
+	}
+	if body := gh.WithStatus(c.Body, ""); body != c.Body {
+		if err := repo.UpsertComment(ctx, num, c, body); err != nil {
+			log.Printf("%s#%d: clear status: %v", repoName, num, err)
+		}
+	}
 }
