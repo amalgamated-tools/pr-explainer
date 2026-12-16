@@ -20,56 +20,65 @@ const (
 	toolExecTimout = 30 * time.Second
 )
 
-func toolDefs() []anthropic.BetaToolUnionParam {
+// toolSpec is a provider-neutral tool definition, shared by the Anthropic
+// and OpenAI-style clients.
+type toolSpec struct {
+	Name     string
+	Desc     string
+	Props    map[string]any
+	Required []string
+}
+
+func toolSpecs() []toolSpec {
 	ref := map[string]any{"type": "string", "enum": []string{"head", "base"}, "description": "head = the PR's version (default); base = before the change"}
-	defs := []anthropic.BetaToolParam{
+	return []toolSpec{
 		{
-			Name:        "read_file",
-			Description: anthropic.String("Read a file from the head or base tree with line numbers. Returns at most 400 lines per call; pass start/end to page through larger files."),
-			InputSchema: anthropic.BetaToolInputSchemaParam{
-				Properties: map[string]any{
-					"path":  map[string]any{"type": "string", "description": "Repository-relative path"},
-					"ref":   ref,
-					"start": map[string]any{"type": "integer", "description": "First line (default 1)"},
-					"end":   map[string]any{"type": "integer", "description": "Last line (default start+399)"},
-				},
-				Required: []string{"path"},
+			Name: "read_file",
+			Desc: "Read a file from the head or base tree with line numbers. Returns at most 400 lines per call; pass start/end to page through larger files.",
+			Props: map[string]any{
+				"path":  map[string]any{"type": "string", "description": "Repository-relative path"},
+				"ref":   ref,
+				"start": map[string]any{"type": "integer", "description": "First line (default 1)"},
+				"end":   map[string]any{"type": "integer", "description": "Last line (default start+399)"},
+			},
+			Required: []string{"path"},
+		},
+		{
+			Name: "grep",
+			Desc: "Search file contents with an extended regular expression (grep -E). Returns up to 80 matching lines as path:line:text.",
+			Props: map[string]any{
+				"pattern": map[string]any{"type": "string"},
+				"ref":     ref,
+				"path":    map[string]any{"type": "string", "description": "Directory or file to search (default: whole repo)"},
+			},
+			Required: []string{"pattern"},
+		},
+		{
+			Name: "list_dir",
+			Desc: "List files and directories two levels deep under a path.",
+			Props: map[string]any{
+				"path": map[string]any{"type": "string", "description": "Directory (default: repo root)"},
+				"ref":  ref,
 			},
 		},
 		{
-			Name:        "grep",
-			Description: anthropic.String("Search file contents with an extended regular expression (grep -E). Returns up to 80 matching lines as path:line:text."),
-			InputSchema: anthropic.BetaToolInputSchemaParam{
-				Properties: map[string]any{
-					"pattern": map[string]any{"type": "string"},
-					"ref":     ref,
-					"path":    map[string]any{"type": "string", "description": "Directory or file to search (default: whole repo)"},
-				},
-				Required: []string{"pattern"},
-			},
-		},
-		{
-			Name:        "list_dir",
-			Description: anthropic.String("List files and directories two levels deep under a path."),
-			InputSchema: anthropic.BetaToolInputSchemaParam{
-				Properties: map[string]any{
-					"path": map[string]any{"type": "string", "description": "Directory (default: repo root)"},
-					"ref":  ref,
-				},
-			},
-		},
-		{
-			Name:        "get_issue",
-			Description: anthropic.String("Fetch an issue or pull request in this repository by number: title, body, state and comments."),
-			InputSchema: anthropic.BetaToolInputSchemaParam{
-				Properties: map[string]any{"number": map[string]any{"type": "integer"}},
-				Required:   []string{"number"},
-			},
+			Name:     "get_issue",
+			Desc:     "Fetch an issue or pull request in this repository by number: title, body, state and comments.",
+			Props:    map[string]any{"number": map[string]any{"type": "integer"}},
+			Required: []string{"number"},
 		},
 	}
-	out := make([]anthropic.BetaToolUnionParam, len(defs))
-	for i := range defs {
-		out[i] = anthropic.BetaToolUnionParam{OfTool: &defs[i]}
+}
+
+func toolDefs() []anthropic.BetaToolUnionParam {
+	specs := toolSpecs()
+	out := make([]anthropic.BetaToolUnionParam, len(specs))
+	for i, sp := range specs {
+		out[i] = anthropic.BetaToolUnionParam{OfTool: &anthropic.BetaToolParam{
+			Name:        sp.Name,
+			Description: anthropic.String(sp.Desc),
+			InputSchema: anthropic.BetaToolInputSchemaParam{Properties: sp.Props, Required: sp.Required},
+		}}
 	}
 	return out
 }

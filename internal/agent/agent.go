@@ -41,6 +41,9 @@ type Env struct {
 	// NoFallbacks leaves out the server-side fallback beta, for
 	// Anthropic-compatible gateways that reject the field.
 	NoFallbacks bool
+	// Gateway, when set, serves non-Claude models through gollm's
+	// OpenAI-style endpoints.
+	Gateway *Gateway
 
 	mu    sync.Mutex
 	Usage Usage
@@ -166,6 +169,9 @@ func (e *Env) Revise(ctx context.Context, ex *Explanation, flags []Flag) (*Expla
 }
 
 func (e *Env) loop(ctx context.Context, system, user string, effort anthropic.BetaOutputConfigEffort, maxTurns int, dst any) error {
+	if r := e.route(e.WriterModel); r != routeMessages {
+		return e.oaLoop(ctx, e.WriterModel, r, system, user, Schema(), true, maxTurns, string(effort), dst)
+	}
 	tools := toolDefs()
 	adaptive := anthropic.BetaThinkingConfigAdaptiveParam{}
 	params := anthropic.BetaMessageNewParams{
@@ -297,6 +303,15 @@ func (e *Env) Critique(ctx context.Context, items []CriticItem) ([]Verdict, erro
 		"supported": map[string]any{"type": "boolean"},
 		"reason":    map[string]any{"type": "string"},
 	}))})
+	if r := e.route(e.CriticModel); r != routeMessages {
+		var out struct {
+			Verdicts []Verdict `json:"verdicts"`
+		}
+		if err := e.oaLoop(ctx, e.CriticModel, r, criticPrompt, b.String(), schema, false, 1, "medium", &out); err != nil {
+			return nil, err
+		}
+		return out.Verdicts, nil
+	}
 	adaptive := anthropic.BetaThinkingConfigAdaptiveParam{}
 	params := anthropic.BetaMessageNewParams{
 		Model:     e.CriticModel,

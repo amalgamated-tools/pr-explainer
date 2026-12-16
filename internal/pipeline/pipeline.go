@@ -39,7 +39,9 @@ type Config struct {
 	// Gateway is true when requests go to an Anthropic-compatible gateway
 	// (gollm) instead of the Anthropic API: no fallbacks field, and no
 	// per-token cost in the comment.
-	Gateway   bool
+	Gateway bool
+	// GW routes non-Claude models through the gateway's OpenAI-style APIs.
+	GW        *agent.Gateway
 	MaxRepoMB int64
 	Logf      func(format string, args ...any)
 }
@@ -49,10 +51,11 @@ func ConfigFromEnv() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	llm, gateway, err := llmClient()
+	llm, gw, err := llmClient()
 	if err != nil {
 		return Config{}, err
 	}
+	gateway := gw != nil
 	writer, critic := "claude-opus-5-5", "claude-sonnet-5-5"
 	if gateway {
 		writer, critic = "claude-opus-5.5", "claude-sonnet-5.5" // gollm model IDs
@@ -71,6 +74,7 @@ func ConfigFromEnv() (Config, error) {
 		App:         app,
 		Anthropic:   llm,
 		Gateway:     gateway,
+		GW:          gw,
 		Render:      rc,
 		WriterModel: envOr("WRITER_MODEL", writer),
 		CriticModel: envOr("CRITIC_MODEL", critic),
@@ -86,36 +90,43 @@ func ConfigFromEnv() (Config, error) {
 // LLM_GATEWAY_API_KEY, optionally through the HTTP proxy in LLM_GATEWAY_PROXY. Otherwise it
 // uses the Anthropic API. The base URL is always explicit, so an inherited
 // ANTHROPIC_BASE_URL can't silently reroute the app's traffic.
-func llmClient() (anthropic.Client, bool, error) {
+func llmClient() (anthropic.Client, *agent.Gateway, error) {
 	if base := os.Getenv("LLM_GATEWAY_BASE_URL"); base != "" {
 		key := os.Getenv("LLM_GATEWAY_API_KEY")
 		if key == "" {
-			return anthropic.Client{}, false, errors.New("LLM_GATEWAY_BASE_URL is set but LLM_GATEWAY_API_KEY is not")
+			return anthropic.Client{}, nil, errors.New("LLM_GATEWAY_BASE_URL is set but LLM_GATEWAY_API_KEY is not")
 		}
 		tr := http.DefaultTransport.(*http.Transport).Clone()
 		tr.Proxy = nil
 		if p := os.Getenv("LLM_GATEWAY_PROXY"); p != "" {
 			u, err := url.Parse(p)
 			if err != nil {
-				return anthropic.Client{}, false, fmt.Errorf("LLM_GATEWAY_PROXY: %w", err)
+				return anthropic.Client{}, nil, fmt.Errorf("LLM_GATEWAY_PROXY: %w", err)
 			}
 			tr.Proxy = http.ProxyURL(u)
 		}
 		// The SDK appends /v1/messages, so drop a trailing /v1.
 		base = strings.TrimSuffix(strings.TrimSuffix(base, "/"), "/v1")
+		hc := &http.Client{Transport: tr, Timeout: 15 * time.Minute}
+		gw := &agent.Gateway{BaseURL: base, Key: key, HTTP: hc}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := gw.LoadCatalog(ctx); err != nil {
+			return anthropic.Client{}, nil, fmt.Errorf("load gateway model list: %w", err)
+		}
 		return anthropic.NewClient(
 			option.WithBaseURL(base),
 			option.WithAPIKey(key),
-			option.WithHTTPClient(&http.Client{Transport: tr}),
-		), true, nil
+			option.WithHTTPClient(hc),
+		), gw, nil
 	}
 	if os.Getenv("ANTHROPIC_API_KEY") == "" {
-		return anthropic.Client{}, false, errors.New("set ANTHROPIC_API_KEY, or LLM_GATEWAY_BASE_URL and LLM_GATEWAY_API_KEY")
+		return anthropic.Client{}, nil, errors.New("set ANTHROPIC_API_KEY, or LLM_GATEWAY_BASE_URL and LLM_GATEWAY_API_KEY")
 	}
 	return anthropic.NewClient(
 		option.WithBaseURL(envOr("PR_EXPLAINER_ANTHROPIC_BASE_URL", "https://api.anthropic.com")),
 		option.WithAPIKey(os.Getenv("ANTHROPIC_API_KEY")),
-	), false, nil
+	), nil, nil
 }
 
 func envOr(k, def string) string {
@@ -264,7 +275,7 @@ func Run(ctx context.Context, cfg Config, req Request) (Result, error) {
 
 	env := &agent.Env{
 		Client: cfg.Anthropic, WriterModel: cfg.WriterModel, CriticModel: cfg.CriticModel,
-		Box: box, Repo: repo, Logf: logf, NoFallbacks: cfg.Gateway,
+		Box: box, Repo: repo, Logf: logf, NoFallbacks: cfg.Gateway, Gateway: cfg.GW,
 	}
 	in := agent.Input{
 		Repo: req.Repo, Number: req.Number, Title: pr.GetTitle(), Author: pr.GetUser().GetLogin(),
@@ -285,22 +296,36 @@ func Run(ctx context.Context, cfg Config, req Request) (Result, error) {
 	if len(stats.flags) > 0 {
 		logf("critic flagged %d of %d claims; revising", len(stats.flags), stats.claims)
 		revised, err := env.Revise(ctx, ex, stats.flags)
+		if err == nil {
+			err = usableRevision(ex, revised)
+		}
 		if err != nil {
-			return Result{}, fmt.Errorf("revise: %w", err)
+			// A failed or gutted revision must not replace a good draft:
+			// keep the draft and drop only the flagged claims.
+			logf("revision unusable (%v); removing the flagged claims instead", err)
+			ids := map[string]string{}
+			for _, f := range stats.flags {
+				ids[f.ID] = "Its summary didn't hold up when checked against the code."
+			}
+			ex.Remove(ids)
+			verify.Coverage(ex, files)
+			stats.removed += len(stats.flags)
+			stats.corrected = 0
+		} else {
+			second, err := check(ctx, env, revised, files)
+			if err != nil {
+				return Result{}, err
+			}
+			ids := map[string]string{}
+			for _, f := range second.flags {
+				ids[f.ID] = "Its summary didn't hold up when checked against the code."
+			}
+			revised.Remove(ids)
+			verify.Coverage(revised, files)
+			stats.removed += second.removed + len(second.flags)
+			stats.corrected = max(len(stats.flags)-len(second.flags), 0)
+			ex = revised
 		}
-		second, err := check(ctx, env, revised, files)
-		if err != nil {
-			return Result{}, err
-		}
-		ids := map[string]string{}
-		for _, f := range second.flags {
-			ids[f.ID] = "Its summary didn't hold up when checked against the code."
-		}
-		revised.Remove(ids)
-		verify.Coverage(revised, files)
-		stats.removed += second.removed + len(second.flags)
-		stats.corrected = max(len(stats.flags)-len(second.flags), 0)
-		ex = revised
 	}
 	logf("checked %d claims: %d corrected, %d removed", stats.claims, stats.corrected, stats.removed)
 
@@ -433,4 +458,16 @@ func costOrUnknown(cfg Config, u agent.Usage) float64 {
 		return -1
 	}
 	return u.CostUSD()
+}
+
+// usableRevision rejects a revision that lost the TL;DR or more than half
+// of the draft's claims; revisions should only touch flagged claims.
+func usableRevision(draft, revised *agent.Explanation) error {
+	if strings.TrimSpace(revised.TLDR) == "" {
+		return errors.New("no TL;DR")
+	}
+	if d, r := len(draft.Claims()), len(revised.Claims()); r < d/2 {
+		return fmt.Errorf("kept %d of %d claims", r, d)
+	}
+	return nil
 }
