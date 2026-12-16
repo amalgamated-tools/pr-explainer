@@ -99,8 +99,12 @@ func Comment(ex *agent.Explanation, m Meta) string {
 		b.WriteString("\n")
 	}
 
-	fmt.Fprintf(&b, "---\n<sub>Explains `%s`. Checked %d claims against the code: %d corrected, %d removed. %d tool calls, about $%.2f with %s. Prototype; it doesn't review or approve.</sub>\n",
-		short(m.HeadSHA), m.Stats.Claims, m.Stats.Corrected, m.Stats.Removed, m.ToolCalls, m.CostUSD, m.Models)
+	cost := ""
+	if m.CostUSD >= 0 {
+		cost = fmt.Sprintf("about $%.2f ", m.CostUSD)
+	}
+	fmt.Fprintf(&b, "---\n<sub>Explains `%s`. Checked %d claims against the code: %d corrected, %d removed. %d tool calls, %swith %s. Prototype; it doesn't review or approve.</sub>\n",
+		short(m.HeadSHA), m.Stats.Claims, m.Stats.Corrected, m.Stats.Removed, m.ToolCalls, cost, m.Models)
 	return b.String()
 }
 

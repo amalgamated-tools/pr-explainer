@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -33,8 +35,13 @@ type Config struct {
 	CriticModel string
 	Debounce    time.Duration
 	Post        bool // false: dry run, print only
-	MaxRepoMB   int64
-	Logf        func(format string, args ...any)
+	IncludeBots bool // explain PRs opened by bots (dependabot etc.)
+	// Gateway is true when requests go to an Anthropic-compatible gateway
+	// (gollm) instead of the Anthropic API: no fallbacks field, and no
+	// per-token cost in the comment.
+	Gateway   bool
+	MaxRepoMB int64
+	Logf      func(format string, args ...any)
 }
 
 func ConfigFromEnv() (Config, error) {
@@ -42,8 +49,13 @@ func ConfigFromEnv() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	if os.Getenv("ANTHROPIC_API_KEY") == "" {
-		return Config{}, errors.New("ANTHROPIC_API_KEY is not set")
+	llm, gateway, err := llmClient()
+	if err != nil {
+		return Config{}, err
+	}
+	writer, critic := "claude-opus-5-5", "claude-sonnet-5-5"
+	if gateway {
+		writer, critic = "claude-opus-5.5", "claude-sonnet-5.5" // gollm model IDs
 	}
 	rc, err := render.NewClient()
 	if err != nil {
@@ -56,21 +68,54 @@ func ConfigFromEnv() (Config, error) {
 		debounce = time.Duration(s) * time.Second
 	}
 	return Config{
-		App: app,
-		// Pin the endpoint: an inherited ANTHROPIC_BASE_URL (e.g. from a dev
-		// tool's proxy) must not silently reroute the app's traffic.
-		Anthropic: anthropic.NewClient(
-			option.WithBaseURL(envOr("PR_EXPLAINER_ANTHROPIC_BASE_URL", "https://api.anthropic.com")),
-			option.WithAPIKey(os.Getenv("ANTHROPIC_API_KEY")),
-		),
+		App:         app,
+		Anthropic:   llm,
+		Gateway:     gateway,
 		Render:      rc,
-		WriterModel: envOr("WRITER_MODEL", "claude-opus-5-5"),
-		CriticModel: envOr("CRITIC_MODEL", "claude-sonnet-5-5"),
+		WriterModel: envOr("WRITER_MODEL", writer),
+		CriticModel: envOr("CRITIC_MODEL", critic),
 		Debounce:    debounce,
 		Post:        true,
 		MaxRepoMB:   300,
 		Logf:        log.Printf,
 	}, nil
+}
+
+// llmClient builds the Messages API client. With LLM_GATEWAY_BASE_URL set it talks
+// to a gollm gateway (Anthropic-compatible, backed by GitHub Copilot) using
+// LLM_GATEWAY_API_KEY, optionally through the HTTP proxy in LLM_GATEWAY_PROXY. Otherwise it
+// uses the Anthropic API. The base URL is always explicit, so an inherited
+// ANTHROPIC_BASE_URL can't silently reroute the app's traffic.
+func llmClient() (anthropic.Client, bool, error) {
+	if base := os.Getenv("LLM_GATEWAY_BASE_URL"); base != "" {
+		key := os.Getenv("LLM_GATEWAY_API_KEY")
+		if key == "" {
+			return anthropic.Client{}, false, errors.New("LLM_GATEWAY_BASE_URL is set but LLM_GATEWAY_API_KEY is not")
+		}
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.Proxy = nil
+		if p := os.Getenv("LLM_GATEWAY_PROXY"); p != "" {
+			u, err := url.Parse(p)
+			if err != nil {
+				return anthropic.Client{}, false, fmt.Errorf("LLM_GATEWAY_PROXY: %w", err)
+			}
+			tr.Proxy = http.ProxyURL(u)
+		}
+		// The SDK appends /v1/messages, so drop a trailing /v1.
+		base = strings.TrimSuffix(strings.TrimSuffix(base, "/"), "/v1")
+		return anthropic.NewClient(
+			option.WithBaseURL(base),
+			option.WithAPIKey(key),
+			option.WithHTTPClient(&http.Client{Transport: tr}),
+		), true, nil
+	}
+	if os.Getenv("ANTHROPIC_API_KEY") == "" {
+		return anthropic.Client{}, false, errors.New("set ANTHROPIC_API_KEY, or LLM_GATEWAY_BASE_URL and LLM_GATEWAY_API_KEY")
+	}
+	return anthropic.NewClient(
+		option.WithBaseURL(envOr("PR_EXPLAINER_ANTHROPIC_BASE_URL", "https://api.anthropic.com")),
+		option.WithAPIKey(os.Getenv("ANTHROPIC_API_KEY")),
+	), false, nil
 }
 
 func envOr(k, def string) string {
@@ -126,7 +171,7 @@ func Run(ctx context.Context, cfg Config, req Request) (Result, error) {
 	if pr.GetState() != "open" {
 		return Result{Status: "skipped", Reason: "PR is " + pr.GetState()}, nil
 	}
-	if pr.GetUser().GetType() == "Bot" {
+	if pr.GetUser().GetType() == "Bot" && !cfg.IncludeBots {
 		return Result{Status: "skipped", Reason: "PR opened by a bot"}, nil
 	}
 
@@ -219,7 +264,7 @@ func Run(ctx context.Context, cfg Config, req Request) (Result, error) {
 
 	env := &agent.Env{
 		Client: cfg.Anthropic, WriterModel: cfg.WriterModel, CriticModel: cfg.CriticModel,
-		Box: box, Repo: repo, Logf: logf,
+		Box: box, Repo: repo, Logf: logf, NoFallbacks: cfg.Gateway,
 	}
 	in := agent.Input{
 		Repo: req.Repo, Number: req.Number, Title: pr.GetTitle(), Author: pr.GetUser().GetLogin(),
@@ -264,7 +309,7 @@ func Run(ctx context.Context, cfg Config, req Request) (Result, error) {
 		Repo: req.Repo, HeadSHA: head, BaseSHA: mergeBase, DiffHash: hash, Skipped: skipped,
 		Stats:     rnd.Stats{Claims: stats.claims, Corrected: stats.corrected, Removed: stats.removed},
 		Models:    modelNames(cfg),
-		CostUSD:   env.Usage.CostUSD(),
+		CostUSD:   costOrUnknown(cfg, env.Usage),
 		ToolCalls: env.Usage.ToolCalls,
 	})
 	res := Result{Status: "printed", SHA: head, CostUSD: env.Usage.CostUSD(), Markdown: md}
@@ -345,7 +390,7 @@ func check(ctx context.Context, env *agent.Env, ex *agent.Explanation, files []d
 
 func modelNames(cfg Config) string {
 	pretty := func(m string) string {
-		r := strings.NewReplacer("claude-", "", "-5-5", " 5.5", "opus", "Opus", "sonnet", "Sonnet", "haiku", "Haiku")
+		r := strings.NewReplacer("claude-", "", "-5-5", " 5.5", "-5.5", " 5.5", "opus", "Opus", "sonnet", "Sonnet", "haiku", "Haiku")
 		return r.Replace(m)
 	}
 	return pretty(cfg.WriterModel) + " + " + pretty(cfg.CriticModel)
@@ -379,4 +424,13 @@ func firstLine(s string, n int) string {
 		s = s[:n] + "…"
 	}
 	return s
+}
+
+// costOrUnknown returns -1 through a gateway: Copilot bills by request, not
+// by token, so a list-price estimate would mislead.
+func costOrUnknown(cfg Config, u agent.Usage) float64 {
+	if cfg.Gateway {
+		return -1
+	}
+	return u.CostUSD()
 }

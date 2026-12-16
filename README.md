@@ -83,7 +83,11 @@ render services create --type web_service --name pr-explainer-webhook --runtime 
 In `.env`, for the workflow, put the PEM on one line with literal `\n` between lines. Then put the service URL plus `/webhook` in the GitHub App and activate it.
 
 ## Knobs
-`DEBOUNCE_SECONDS` (default 90), `WRITER_MODEL` (default `claude-opus-5-5`), `CRITIC_MODEL` (default `claude-sonnet-5-5`). Bump `agent.PromptVersion` after changing prompts; that changes the diff hash, so old PRs get re-explained.
+`DEBOUNCE_SECONDS` (default 90), `WRITER_MODEL` (default `claude-opus-5-5`), `CRITIC_MODEL` (default `claude-sonnet-5-5`). 
+
+**gollm gateway.** Set `LLM_GATEWAY_BASE_URL` (e.g. `https://llm-gateway.example.com/v1`), `LLM_GATEWAY_API_KEY` and, if needed, `LLM_GATEWAY_PROXY` (e.g. `http://tailscale-proxy-va:1056`) to send Claude requests through [gollm](https://github.com/amalgamated-tools/gollm) instead of the Anthropic API. Defaults become `claude-opus-5.5` and `claude-sonnet-5.5`. gollm rejects the server-side `fallbacks` field, so it's left out, and the comment shows no dollar cost because Copilot bills per request. Only Claude models serve `/v1/messages` there. The proxy is a private service in Virginia, so the workflow must run in Virginia too (sandboxes stay in Oregon, the only sandbox region).
+
+Bump `agent.PromptVersion` after changing prompts; that changes the diff hash, so old PRs get re-explained.
 
 ## Known limits
 - The Go workflow SDK has no durable sleep, so the debounce wait is a plain sleep inside the task (about 90 s of task compute per push).

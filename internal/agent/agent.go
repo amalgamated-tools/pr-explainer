@@ -38,6 +38,9 @@ type Env struct {
 	Repo        *gh.Repo
 	MaxTurns    int
 	Logf        func(format string, args ...any)
+	// NoFallbacks leaves out the server-side fallback beta, for
+	// Anthropic-compatible gateways that reject the field.
+	NoFallbacks bool
 
 	mu    sync.Mutex
 	Usage Usage
@@ -62,7 +65,7 @@ func (u Usage) CostUSD() float64 {
 	}
 	total := 0.0
 	for model, m := range u.ByModel {
-		p, ok := prices[model]
+		p, ok := prices[strings.ReplaceAll(model, ".", "-")]
 		if !ok {
 			continue
 		}
@@ -178,10 +181,9 @@ func (e *Env) loop(ctx context.Context, system, user string, effort anthropic.Be
 		// Automatic breakpoint on the last block, so each turn reuses the
 		// cached prefix of the growing conversation.
 		CacheControl: anthropic.NewBetaCacheControlEphemeralParam(),
-		Fallbacks:    anthropic.BetaFallbacksParamOfDefault(),
-		Betas:        []anthropic.AnthropicBeta{anthropic.AnthropicBetaServerSideFallback2026_07_01},
 		Messages:     []anthropic.BetaMessageParam{anthropic.NewBetaUserMessage(anthropic.NewBetaTextBlock(user))},
 	}
+	e.withFallbacks(&params)
 	if maxTurns == 0 {
 		maxTurns = 30
 	}
@@ -296,7 +298,7 @@ func (e *Env) Critique(ctx context.Context, items []CriticItem) ([]Verdict, erro
 		"reason":    map[string]any{"type": "string"},
 	}))})
 	adaptive := anthropic.BetaThinkingConfigAdaptiveParam{}
-	msg, err := e.call(ctx, anthropic.BetaMessageNewParams{
+	params := anthropic.BetaMessageNewParams{
 		Model:     e.CriticModel,
 		MaxTokens: 16000,
 		System:    []anthropic.BetaTextBlockParam{{Text: criticPrompt}},
@@ -305,10 +307,10 @@ func (e *Env) Critique(ctx context.Context, items []CriticItem) ([]Verdict, erro
 			Effort: anthropic.BetaOutputConfigEffortMedium,
 			Format: anthropic.BetaJSONOutputFormatParam{Schema: schema},
 		},
-		Fallbacks: anthropic.BetaFallbacksParamOfDefault(),
-		Betas:     []anthropic.AnthropicBeta{anthropic.AnthropicBetaServerSideFallback2026_07_01},
-		Messages:  []anthropic.BetaMessageParam{anthropic.NewBetaUserMessage(anthropic.NewBetaTextBlock(b.String()))},
-	})
+		Messages: []anthropic.BetaMessageParam{anthropic.NewBetaUserMessage(anthropic.NewBetaTextBlock(b.String()))},
+	}
+	e.withFallbacks(&params)
+	msg, err := e.call(ctx, params)
 	if err != nil {
 		return nil, err
 	}
@@ -335,4 +337,14 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return s[:n] + "…"
+}
+
+// withFallbacks turns on server-side fallback for refusals, unless the
+// endpoint doesn't accept it.
+func (e *Env) withFallbacks(p *anthropic.BetaMessageNewParams) {
+	if e.NoFallbacks {
+		return
+	}
+	p.Fallbacks = anthropic.BetaFallbacksParamOfDefault()
+	p.Betas = append(p.Betas, anthropic.AnthropicBetaServerSideFallback2026_07_01)
 }
