@@ -311,16 +311,28 @@ func (r *Repo) UpsertComment(ctx context.Context, n int, existing *CommentState,
 const statusPrefix = "<!-- pr-explainer-status -->"
 
 // WithStatus replaces (or with status=="" removes) the status line.
+//
+// The status renders as its own quote block: the hidden marker goes at the
+// end of the line (a leading comment would stop GitHub from seeing the ">"),
+// and a blank line separates it from the heading. Lines in the older
+// marker-first format are removed too.
 func WithStatus(body, status string) string {
 	lines := strings.Split(body, "\n")
-	out := make([]string, 0, len(lines)+1)
+	out := make([]string, 0, len(lines)+2)
+	skipBlank := false
 	for _, l := range lines {
-		if strings.HasPrefix(l, statusPrefix) {
+		if strings.Contains(l, statusPrefix) {
+			skipBlank = true // drop the blank line that follows a status
 			continue
 		}
+		if skipBlank && strings.TrimSpace(l) == "" {
+			skipBlank = false
+			continue
+		}
+		skipBlank = false
 		out = append(out, l)
 		if strings.HasPrefix(l, Marker) && status != "" {
-			out = append(out, statusPrefix+status)
+			out = append(out, strings.TrimRight(status, "\n")+" "+statusPrefix, "")
 		}
 	}
 	return strings.Join(out, "\n")
