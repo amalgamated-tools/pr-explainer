@@ -14,9 +14,9 @@ import (
 	"time"
 )
 
-// Gateway is a gollm server. Claude models go through its Anthropic-compatible
-// /v1/messages with the Anthropic SDK; every other model goes through the
-// OpenAI-style endpoint its catalog entry lists: /responses (GPT-5/6, Grok,
+// Gateway is an LLM gateway (e.g. gollm). Claude models go through its
+// Anthropic-compatible /v1/messages with the Anthropic SDK; every other model
+// goes through the OpenAI-compatible endpoint its catalog entry lists: /responses (GPT-5/6, Grok,
 // MAI) or /chat/completions (Gemini, GPT-4.x).
 type Gateway struct {
 	BaseURL string // without /v1

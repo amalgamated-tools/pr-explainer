@@ -41,8 +41,8 @@ type Env struct {
 	// NoFallbacks leaves out the server-side fallback beta, for
 	// Anthropic-compatible gateways that reject the field.
 	NoFallbacks bool
-	// Gateway, when set, serves non-Claude models through gollm's
-	// OpenAI-style endpoints.
+	// Gateway, when set, serves non-Claude models through the gateway's
+	// OpenAI-compatible endpoints.
 	Gateway *Gateway
 	// Check, when set, runs before each model call; an error stops the
 	// run (e.g. the PR was closed or got a newer push).

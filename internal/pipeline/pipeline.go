@@ -39,8 +39,8 @@ type Config struct {
 	FirstDebounce time.Duration
 	Post          bool // false: dry run, print only
 	IncludeBots   bool // explain PRs opened by bots (dependabot etc.)
-	// Gateway is true when requests go to an Anthropic-compatible gateway
-	// (gollm) instead of the Anthropic API: no fallbacks field, and no
+	// Gateway is true when requests go to an Anthropic/OpenAI-compatible
+	// gateway instead of the Anthropic API: no fallbacks field, and no
 	// per-token cost in the comment.
 	Gateway bool
 	// GW routes non-Claude models through the gateway's OpenAI-style APIs.
@@ -61,7 +61,7 @@ func ConfigFromEnv() (Config, error) {
 	gateway := gw != nil
 	writer, critic := "claude-opus-5-5", "claude-sonnet-5-5"
 	if gateway {
-		writer, critic = "claude-opus-5.5", "claude-sonnet-5.5" // gollm model IDs
+		writer, critic = "claude-opus-5.5", "claude-sonnet-5.5" // gateway model IDs
 	}
 	rc, err := render.NewClient()
 	if err != nil {
@@ -83,10 +83,10 @@ func ConfigFromEnv() (Config, error) {
 	}, nil
 }
 
-// llmClient builds the Messages API client. With LLM_GATEWAY_BASE_URL set it talks
-// to a gollm gateway (Anthropic-compatible, backed by GitHub Copilot) using
-// LLM_GATEWAY_API_KEY, optionally through the HTTP proxy in LLM_GATEWAY_PROXY. Otherwise it
-// uses the Anthropic API. The base URL is always explicit, so an inherited
+// llmClient builds the Messages API client. With LLM_GATEWAY_BASE_URL set it
+// talks to an LLM gateway that serves the Anthropic Messages API and
+// OpenAI-compatible APIs, using LLM_GATEWAY_API_KEY, optionally through the
+// HTTP proxy in LLM_GATEWAY_PROXY. Otherwise it uses the Anthropic API. The base URL is always explicit, so an inherited
 // ANTHROPIC_BASE_URL can't silently reroute the app's traffic.
 func llmClient() (anthropic.Client, *agent.Gateway, error) {
 	if base := os.Getenv("LLM_GATEWAY_BASE_URL"); base != "" {
@@ -520,8 +520,8 @@ func firstLine(s string, n int) string {
 	return s
 }
 
-// costOrUnknown returns -1 through a gateway: Copilot bills by request, not
-// by token, so a list-price estimate would mislead.
+// costOrUnknown returns -1 through a gateway: its billing may not be per
+// token, so a list-price estimate would mislead.
 func costOrUnknown(cfg Config, u agent.Usage) float64 {
 	if cfg.Gateway {
 		return -1
