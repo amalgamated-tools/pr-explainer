@@ -1,0 +1,382 @@
+// Package pipeline runs one explanation end to end: debounce, reuse check,
+// prepare, sandboxed agent, verification, publish.
+package pipeline
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/anthropics/anthropic-sdk-go/v2"
+	"github.com/anthropics/anthropic-sdk-go/v2/option"
+	"github.com/render-oss/sdk/go/pkg/render"
+
+	"github.com/amalgamated-tools/pr-explainer/internal/agent"
+	"github.com/amalgamated-tools/pr-explainer/internal/diff"
+	"github.com/amalgamated-tools/pr-explainer/internal/gh"
+	rnd "github.com/amalgamated-tools/pr-explainer/internal/render"
+	"github.com/amalgamated-tools/pr-explainer/internal/sandbox"
+	"github.com/amalgamated-tools/pr-explainer/internal/verify"
+)
+
+type Config struct {
+	App         gh.AppConfig
+	Anthropic   anthropic.Client
+	Render      *render.Client
+	WriterModel string
+	CriticModel string
+	Debounce    time.Duration
+	Post        bool // false: dry run, print only
+	MaxRepoMB   int64
+	Logf        func(format string, args ...any)
+}
+
+func ConfigFromEnv() (Config, error) {
+	app, err := gh.AppConfigFromEnv()
+	if err != nil {
+		return Config{}, err
+	}
+	if os.Getenv("ANTHROPIC_API_KEY") == "" {
+		return Config{}, errors.New("ANTHROPIC_API_KEY is not set")
+	}
+	rc, err := render.NewClient()
+	if err != nil {
+		return Config{}, fmt.Errorf("render client: %w", err)
+	}
+	debounce := 90 * time.Second
+	if v := os.Getenv("DEBOUNCE_SECONDS"); v != "" {
+		var s int
+		fmt.Sscanf(v, "%d", &s)
+		debounce = time.Duration(s) * time.Second
+	}
+	return Config{
+		App: app,
+		// Pin the endpoint: an inherited ANTHROPIC_BASE_URL (e.g. from a dev
+		// tool's proxy) must not silently reroute the app's traffic.
+		Anthropic: anthropic.NewClient(
+			option.WithBaseURL(envOr("PR_EXPLAINER_ANTHROPIC_BASE_URL", "https://api.anthropic.com")),
+			option.WithAPIKey(os.Getenv("ANTHROPIC_API_KEY")),
+		),
+		Render:      rc,
+		WriterModel: envOr("WRITER_MODEL", "claude-opus-5-5"),
+		CriticModel: envOr("CRITIC_MODEL", "claude-sonnet-5-5"),
+		Debounce:    debounce,
+		Post:        true,
+		MaxRepoMB:   300,
+		Logf:        log.Printf,
+	}, nil
+}
+
+func envOr(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
+}
+
+type Request struct {
+	Repo           string `json:"repo"`
+	Number         int    `json:"number"`
+	SHA            string `json:"sha"` // head SHA that triggered the run; "" = current head
+	InstallationID int64  `json:"installation_id"`
+}
+
+type Result struct {
+	Status   string  `json:"status"` // posted, printed, reused, superseded, skipped
+	Reason   string  `json:"reason,omitempty"`
+	SHA      string  `json:"sha,omitempty"`
+	CostUSD  float64 `json:"cost_usd,omitempty"`
+	Markdown string  `json:"-"`
+}
+
+func Run(ctx context.Context, cfg Config, req Request) (Result, error) {
+	logf := cfg.Logf
+	if logf == nil {
+		logf = func(string, ...any) {}
+	}
+	repo, err := cfg.App.Repo(req.InstallationID, req.Repo)
+	if err != nil {
+		return Result{}, err
+	}
+
+	// 1. Wait for pushes to stop. Each push starts its own run; only the run
+	//    for the latest head survives this check.
+	if cfg.Debounce > 0 && req.SHA != "" {
+		logf("waiting %s for more pushes", cfg.Debounce)
+		select {
+		case <-time.After(cfg.Debounce):
+		case <-ctx.Done():
+			return Result{}, ctx.Err()
+		}
+	}
+	pr, err := repo.PR(ctx, req.Number)
+	if err != nil {
+		return Result{}, fmt.Errorf("get PR: %w", err)
+	}
+	head := pr.GetHead().GetSHA()
+	if req.SHA != "" && head != req.SHA {
+		return Result{Status: "superseded", Reason: "a newer push (" + short(head) + ") will be explained instead", SHA: req.SHA}, nil
+	}
+	if pr.GetState() != "open" {
+		return Result{Status: "skipped", Reason: "PR is " + pr.GetState()}, nil
+	}
+	if pr.GetUser().GetType() == "Bot" {
+		return Result{Status: "skipped", Reason: "PR opened by a bot"}, nil
+	}
+
+	// 2. Reuse: same diff as the last explanation → just relabel it.
+	rawDiff, err := repo.Diff(ctx, req.Number)
+	if err != nil {
+		return Result{}, fmt.Errorf("get diff: %w", err)
+	}
+	files, err := diff.Parse(rawDiff)
+	if err != nil {
+		return Result{}, fmt.Errorf("parse diff: %w", err)
+	}
+	if len(files) == 0 {
+		return Result{Status: "skipped", Reason: "empty diff"}, nil
+	}
+	hash := diff.Hash(files, agent.PromptVersion, cfg.WriterModel, cfg.CriticModel)
+	existing, err := repo.FindComment(ctx, req.Number)
+	if err != nil {
+		return Result{}, fmt.Errorf("find comment: %w", err)
+	}
+	if existing != nil && existing.DiffHash == hash {
+		if existing.SHA == head {
+			return Result{Status: "reused", Reason: "already explained", SHA: head}, nil
+		}
+		body := strings.Replace(existing.Body, gh.MarkerLine(existing.SHA, existing.DiffHash), gh.MarkerLine(head, hash), 1)
+		body = gh.WithStatus(body, rnd.Reused(head, existing.SHA))
+		if cfg.Post {
+			if err := repo.UpsertComment(ctx, req.Number, existing, body); err != nil {
+				return Result{}, err
+			}
+		}
+		return Result{Status: "reused", SHA: head, Markdown: body}, nil
+	}
+
+	// 3. Prepare inputs (tokens stay in this process).
+	base := pr.GetBase().GetSHA()
+	mergeBase, err := repo.MergeBase(ctx, base, head)
+	if err != nil || mergeBase == "" {
+		logf("merge base lookup failed (%v); using base branch head", err)
+		mergeBase = base
+	}
+	var skipped []string
+	for _, f := range files {
+		if f.Noise {
+			skipped = append(skipped, f.Path)
+		}
+	}
+	linked := map[int]string{}
+	for _, n := range repo.LinkedIssues(pr.GetBody(), req.Number) {
+		if txt, err := repo.IssueText(ctx, n, 8000); err == nil {
+			linked[n] = txt
+		}
+	}
+	tmp, err := os.MkdirTemp("", "pr-explainer-")
+	if err != nil {
+		return Result{}, err
+	}
+	defer os.RemoveAll(tmp)
+	for _, t := range []struct{ sha, dir string }{{head, "head"}, {mergeBase, "base"}} {
+		d := filepath.Join(tmp, t.dir)
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			return Result{}, err
+		}
+		if err := repo.DownloadTree(ctx, t.sha, d, cfg.MaxRepoMB<<20); err != nil {
+			return Result{}, fmt.Errorf("download %s tree: %w", t.dir, err)
+		}
+	}
+
+	// 4. Sandbox + agent.
+	t0 := time.Now()
+	name := fmt.Sprintf("pr-explainer-%s-%d", strings.ReplaceAll(req.Repo, "/", "-"), req.Number)
+	if len(name) > 64 { // API limit
+		name = name[:64]
+	}
+	box, err := sandbox.New(ctx, cfg.Render, name)
+	if err != nil {
+		return Result{}, err
+	}
+	defer func() {
+		if err := box.Close(); err != nil {
+			logf("WARNING: sandbox %s may still be running: %v", box.ID, err)
+		}
+	}()
+	for _, d := range []string{"head", "base"} {
+		if err := box.Upload(ctx, filepath.Join(tmp, d), sandbox.Root+"/"+d); err != nil {
+			return Result{}, fmt.Errorf("upload %s: %w", d, err)
+		}
+	}
+	logf("sandbox %s ready in %s", box.ID, time.Since(t0).Round(time.Second))
+
+	env := &agent.Env{
+		Client: cfg.Anthropic, WriterModel: cfg.WriterModel, CriticModel: cfg.CriticModel,
+		Box: box, Repo: repo, Logf: logf,
+	}
+	in := agent.Input{
+		Repo: req.Repo, Number: req.Number, Title: pr.GetTitle(), Author: pr.GetUser().GetLogin(),
+		Description: pr.GetBody(), LinkedIssues: linked, SkippedFiles: skipped,
+		AnnotatedDiff: diff.Annotate(files, 30_000),
+	}
+	logf("explaining with %s", cfg.WriterModel)
+	ex, err := env.Explain(ctx, in)
+	if err != nil {
+		return Result{}, fmt.Errorf("explain: %w", err)
+	}
+
+	// 5. Verify: code checks, critic, one revision, critic again.
+	stats, err := check(ctx, env, ex, files)
+	if err != nil {
+		return Result{}, err
+	}
+	if len(stats.flags) > 0 {
+		logf("critic flagged %d of %d claims; revising", len(stats.flags), stats.claims)
+		revised, err := env.Revise(ctx, ex, stats.flags)
+		if err != nil {
+			return Result{}, fmt.Errorf("revise: %w", err)
+		}
+		second, err := check(ctx, env, revised, files)
+		if err != nil {
+			return Result{}, err
+		}
+		ids := map[string]string{}
+		for _, f := range second.flags {
+			ids[f.ID] = "Its summary didn't hold up when checked against the code."
+		}
+		revised.Remove(ids)
+		verify.Coverage(revised, files)
+		stats.removed += second.removed + len(second.flags)
+		stats.corrected = max(len(stats.flags)-len(second.flags), 0)
+		ex = revised
+	}
+	logf("checked %d claims: %d corrected, %d removed", stats.claims, stats.corrected, stats.removed)
+
+	// 6. Publish.
+	md := rnd.Comment(ex, rnd.Meta{
+		Repo: req.Repo, HeadSHA: head, BaseSHA: mergeBase, DiffHash: hash, Skipped: skipped,
+		Stats:     rnd.Stats{Claims: stats.claims, Corrected: stats.corrected, Removed: stats.removed},
+		Models:    modelNames(cfg),
+		CostUSD:   env.Usage.CostUSD(),
+		ToolCalls: env.Usage.ToolCalls,
+	})
+	res := Result{Status: "printed", SHA: head, CostUSD: env.Usage.CostUSD(), Markdown: md}
+	if cfg.Post {
+		// Re-check the head: if someone pushed while we worked, don't
+		// overwrite the "updating" banner with a stale explanation.
+		if pr2, err := repo.PR(ctx, req.Number); err == nil && pr2.GetHead().GetSHA() != head {
+			return Result{Status: "superseded", Reason: "head moved during the run", SHA: head, CostUSD: res.CostUSD}, nil
+		}
+		existing, _ = repo.FindComment(ctx, req.Number)
+		if err := repo.UpsertComment(ctx, req.Number, existing, md); err != nil {
+			return Result{}, fmt.Errorf("post comment: %w", err)
+		}
+		res.Status = "posted"
+	}
+	return res, nil
+}
+
+type checkStats struct {
+	claims, corrected, removed int
+	flags                      []agent.Flag
+}
+
+// check runs the code checks, then the critic, and returns the flagged claims.
+func check(ctx context.Context, env *agent.Env, ex *agent.Explanation, files []diff.File) (checkStats, error) {
+	var st checkStats
+	paths := verify.CitedPaths(ex)
+	counts := verify.LineCounts{}
+	for _, side := range []string{"head", "base"} {
+		c, err := env.LineCounts(ctx, side, paths[side])
+		if err != nil {
+			return st, err
+		}
+		counts[side] = c
+	}
+	r := verify.Check(ex, files, counts)
+	st.removed = r.Uncited
+
+	claims := ex.Claims()
+	var all []agent.Cite
+	for _, c := range claims {
+		all = append(all, c.Cites...)
+	}
+	snips, err := env.Snippets(ctx, all, 40)
+	if err != nil {
+		return st, err
+	}
+	evidence := map[string]string{}
+	var items []agent.CriticItem
+	for _, c := range claims {
+		if len(c.Cites) == 0 {
+			continue
+		}
+		var b strings.Builder
+		for _, ct := range c.Cites {
+			fmt.Fprintf(&b, "[%s %s lines %d-%d]\n%s\n", ct.Side, ct.Path, ct.Start, ct.End, snips[fmt.Sprintf("%s:%s:%d-%d", ct.Side, ct.Path, ct.Start, ct.End)])
+		}
+		evidence[c.ID] = b.String()
+		items = append(items, agent.CriticItem{ID: c.ID, Text: c.Text, Evidence: b.String()})
+	}
+	st.claims = len(items)
+	verdicts, err := env.Critique(ctx, items)
+	if err != nil {
+		return st, fmt.Errorf("critic: %w", err)
+	}
+	text := map[string]string{}
+	for _, c := range claims {
+		text[c.ID] = c.Text
+	}
+	for _, v := range verdicts {
+		if !v.Supported && evidence[v.ID] != "" {
+			st.flags = append(st.flags, agent.Flag{ID: v.ID, Text: text[v.ID], Reason: v.Reason, Evidence: evidence[v.ID]})
+		}
+	}
+	sort.Slice(st.flags, func(i, j int) bool { return st.flags[i].ID < st.flags[j].ID })
+	return st, nil
+}
+
+func modelNames(cfg Config) string {
+	pretty := func(m string) string {
+		r := strings.NewReplacer("claude-", "", "-5-5", " 5.5", "opus", "Opus", "sonnet", "Sonnet", "haiku", "Haiku")
+		return r.Replace(m)
+	}
+	return pretty(cfg.WriterModel) + " + " + pretty(cfg.CriticModel)
+}
+
+// ReportFailure swaps the "updating" banner for an error note, so a failed
+// run doesn't leave the comment claiming an update is on its way.
+func ReportFailure(ctx context.Context, cfg Config, req Request, runErr error) {
+	repo, err := cfg.App.Repo(req.InstallationID, req.Repo)
+	if err != nil {
+		return
+	}
+	existing, err := repo.FindComment(ctx, req.Number)
+	if err != nil || existing == nil {
+		return
+	}
+	msg := fmt.Sprintf("> ⚠️ Couldn't explain `%s`; the text below may be out of date. (%s)\n", short(req.SHA), firstLine(runErr.Error(), 200))
+	_ = repo.UpsertComment(ctx, req.Number, existing, gh.WithStatus(existing.Body, msg))
+}
+
+func short(s string) string {
+	if len(s) > 7 {
+		return s[:7]
+	}
+	return s
+}
+
+func firstLine(s string, n int) string {
+	s, _, _ = strings.Cut(s, "\n")
+	if len(s) > n {
+		s = s[:n] + "…"
+	}
+	return s
+}

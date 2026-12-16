@@ -1,0 +1,124 @@
+// Command webhook receives GitHub App webhooks and starts an explainPR task
+// run per PR push. It answers GitHub within milliseconds; all slow work
+// happens in the workflow.
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"time"
+
+	"github.com/google/go-github/v88/github"
+	"github.com/render-oss/sdk/go/pkg/render"
+
+	"github.com/amalgamated-tools/pr-explainer/internal/gh"
+	rnd "github.com/amalgamated-tools/pr-explainer/internal/render"
+)
+
+type server struct {
+	secret []byte
+	app    gh.AppConfig
+	rc     *render.Client
+	slug   render.TaskSlug
+}
+
+func main() {
+	app, err := gh.AppConfigFromEnv()
+	if err != nil {
+		log.Fatal(err)
+	}
+	secret := os.Getenv("GITHUB_WEBHOOK_SECRET")
+	if secret == "" {
+		log.Fatal("GITHUB_WEBHOOK_SECRET is not set")
+	}
+	rc, err := render.NewClient()
+	if err != nil {
+		log.Fatal(err)
+	}
+	s := &server{
+		secret: []byte(secret),
+		app:    app,
+		rc:     rc,
+		slug:   render.TaskSlug(envOr("WORKFLOW_SLUG", "pr-explainer") + "/explainPR"),
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok")) })
+	mux.HandleFunc("POST /webhook", s.webhook)
+	addr := ":" + envOr("PORT", "10000")
+	log.Printf("listening on %s, starting %s", addr, s.slug)
+	log.Fatal(http.ListenAndServe(addr, mux))
+}
+
+func (s *server) webhook(w http.ResponseWriter, r *http.Request) {
+	payload, err := github.ValidatePayload(r, s.secret)
+	if err != nil {
+		http.Error(w, "bad signature", http.StatusUnauthorized)
+		return
+	}
+	event, err := github.ParseWebHook(github.WebHookType(r), payload)
+	if err != nil {
+		http.Error(w, "bad payload", http.StatusBadRequest)
+		return
+	}
+	pe, ok := event.(*github.PullRequestEvent)
+	if !ok {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	switch pe.GetAction() {
+	case "opened", "synchronize", "reopened", "ready_for_review":
+	default:
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	repo := pe.GetRepo().GetFullName()
+	num := pe.GetNumber()
+	sha := pe.GetPullRequest().GetHead().GetSHA()
+	inst := pe.GetInstallation().GetID()
+
+	// Start the run with an idempotency key, so GitHub redelivering the same
+	// event doesn't start a second run.
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+	var input render.TaskData
+	_ = input.FromTaskData0([]any{repo, num, sha, inst})
+	run, err := s.rc.Workflows.RunTask(ctx, s.slug, input, render.WithIdempotencyKey(fmt.Sprintf("%s#%d@%s", repo, num, sha)))
+	if err != nil {
+		log.Printf("%s#%d@%.7s: start task: %v", repo, num, sha, err)
+		http.Error(w, "could not start run", http.StatusBadGateway) // GitHub shows it as a failed delivery
+		return
+	}
+	log.Printf("%s#%d@%.7s: %s → task run %s", repo, num, sha, pe.GetAction(), run.Id)
+	w.WriteHeader(http.StatusAccepted)
+
+	// Mark the existing explanation as outdated right away. No LLM involved.
+	if pe.GetAction() == "synchronize" {
+		go s.markUpdating(repo, num, sha, inst)
+	}
+}
+
+func (s *server) markUpdating(repoName string, num int, sha string, inst int64) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	repo, err := s.app.Repo(inst, repoName)
+	if err != nil {
+		return
+	}
+	c, err := repo.FindComment(ctx, num)
+	if err != nil || c == nil || c.SHA == sha {
+		return
+	}
+	if err := repo.UpsertComment(ctx, num, c, gh.WithStatus(c.Body, rnd.Updating(sha, c.SHA))); err != nil {
+		log.Printf("%s#%d: mark updating: %v", repoName, num, err)
+	}
+}
+
+func envOr(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
+}
