@@ -9,6 +9,8 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/google/go-github/v88/github"
@@ -16,6 +18,7 @@ import (
 
 	"github.com/amalgamated-tools/pr-explainer/internal/gh"
 	rnd "github.com/amalgamated-tools/pr-explainer/internal/render"
+	"github.com/amalgamated-tools/pr-explainer/internal/telemetry"
 )
 
 type server struct {
@@ -26,6 +29,11 @@ type server struct {
 }
 
 func main() {
+	p, err := telemetry.Setup(context.Background(), "pr-explainer-webhook")
+	if err != nil {
+		log.Printf("telemetry: %v", err) // keep running; logs still reach stderr
+	}
+	defer p.Shutdown(context.Background())
 	app, err := gh.AppConfigFromEnv()
 	if err != nil {
 		log.Fatal(err)
@@ -49,7 +57,19 @@ func main() {
 	mux.HandleFunc("POST /webhook", s.webhook)
 	addr := ":" + envOr("PORT", "10000")
 	log.Printf("listening on %s, starting %s", addr, s.slug)
-	log.Fatal(http.ListenAndServe(addr, mux))
+	srv := &http.Server{Addr: addr, Handler: mux}
+	go func() {
+		// Render sends SIGTERM before stopping an instance: flush then.
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, syscall.SIGTERM, os.Interrupt)
+		<-sig
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		srv.Shutdown(ctx)
+	}()
+	if err := srv.ListenAndServe(); err != http.ErrServerClosed {
+		log.Fatal(err)
+	}
 }
 
 func (s *server) webhook(w http.ResponseWriter, r *http.Request) {
@@ -78,16 +98,19 @@ func (s *server) webhook(w http.ResponseWriter, r *http.Request) {
 		// A run in progress stops at its next step check; clear the
 		// "updating" banner now, since no update is coming.
 		log.Printf("%s#%d: closed (merged=%v)", repo, num, pe.GetPullRequest().GetMerged())
+		telemetry.Webhook(r.Context(), repo, pe.GetAction(), "closed")
 		w.WriteHeader(http.StatusNoContent)
 		go s.clearStatus(repo, num, inst)
 		return
 	default:
+		telemetry.Webhook(r.Context(), repo, pe.GetAction(), "ignored")
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	// Bot PRs (dependabot etc.) are skipped here, before a task starts.
 	if pe.GetPullRequest().GetUser().GetType() == "Bot" {
 		log.Printf("%s#%d@%.7s: %s by bot %s, skipped", repo, num, sha, pe.GetAction(), pe.GetPullRequest().GetUser().GetLogin())
+		telemetry.Webhook(r.Context(), repo, pe.GetAction(), "bot")
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -101,10 +124,12 @@ func (s *server) webhook(w http.ResponseWriter, r *http.Request) {
 	run, err := s.rc.Workflows.RunTask(ctx, s.slug, input, render.WithIdempotencyKey(fmt.Sprintf("%s#%d@%s", repo, num, sha)))
 	if err != nil {
 		log.Printf("%s#%d@%.7s: start task: %v", repo, num, sha, err)
+		telemetry.Webhook(r.Context(), repo, pe.GetAction(), "start_failed")
 		http.Error(w, "could not start run", http.StatusBadGateway) // GitHub shows it as a failed delivery
 		return
 	}
 	log.Printf("%s#%d@%.7s: %s → task run %s", repo, num, sha, pe.GetAction(), run.Id)
+	telemetry.Webhook(r.Context(), repo, pe.GetAction(), "started")
 	w.WriteHeader(http.StatusAccepted)
 
 	// Mark the existing explanation as outdated right away. No LLM involved.
