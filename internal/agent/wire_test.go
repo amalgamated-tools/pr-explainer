@@ -43,3 +43,36 @@ func TestWireRoundTrip(t *testing.T) {
 		t.Errorf("round trip mismatch:\n got %+v\nwant %+v", got, ex)
 	}
 }
+
+func TestBatches(t *testing.T) {
+	for _, tc := range []struct {
+		n, size int
+		want    []int
+	}{
+		{0, 12, nil},
+		{5, 12, []int{5}},
+		{12, 12, []int{12}},
+		{13, 12, []int{7, 6}},
+		{55, 12, []int{11, 11, 11, 11, 11}},
+	} {
+		var got []int
+		for _, b := range batches(make([]int, tc.n), tc.size) {
+			got = append(got, len(b))
+		}
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("batches(%d, %d) = %v, want %v", tc.n, tc.size, got, tc.want)
+		}
+	}
+}
+
+func TestApplyBadID(t *testing.T) {
+	ex := &Explanation{Decisions: []Claim{{Text: "a"}}}
+	for _, id := range []string{"decisions[1]", "decisions[-1]", "nope[0]", "decisions", "decisions[x]"} {
+		if ex.Apply(Fix{ID: id, Text: "z"}) {
+			t.Errorf("Apply(%q) = true", id)
+		}
+	}
+	if !ex.Apply(Fix{ID: "decisions[0]", Text: "z"}) || ex.Decisions[0].Text != "z" {
+		t.Error("valid Apply failed")
+	}
+}

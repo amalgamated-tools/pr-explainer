@@ -11,8 +11,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/anthropics/anthropic-sdk-go/v2"
@@ -348,51 +350,57 @@ func run(ctx context.Context, cfg Config, req Request, envOut **agent.Env) (Resu
 	if err := gate(ctx, "the critic"); err != nil {
 		return Result{}, err
 	}
-	stats, err := check(ctx, env, ex, files)
+	t1 := time.Now()
+	stats, err := check(ctx, env, ex, files, nil)
 	if err != nil {
 		return Result{}, err
 	}
 	if len(stats.flags) > 0 {
-		logf("critic flagged %d of %d claims; revising", len(stats.flags), stats.claims)
+		logf("critic flagged %d of %d claims in %s; revising", len(stats.flags), stats.claims, time.Since(t1).Round(time.Second))
 		if err := gate(ctx, "revising"); err != nil {
 			return Result{}, err
 		}
-		revised, err := env.Revise(ctx, ex, stats.flags)
-		if err == nil {
-			err = usableRevision(ex, revised)
-		}
+		t2 := time.Now()
+		fixes, err := env.Revise(ctx, ex, stats.flags)
 		var s *stop
 		if errors.As(err, &s) {
 			return Result{}, err
 		}
 		if err != nil {
-			// A failed or gutted revision must not replace a good draft:
-			// keep the draft and drop only the flagged claims.
-			logf("revision unusable (%v); removing the flagged claims instead", err)
+			// A failed revision must not replace a good draft: keep the
+			// draft and drop only the flagged claims.
+			logf("revision failed (%v); removing the flagged claims instead", err)
 			ids := map[string]string{}
 			for _, f := range stats.flags {
-				ids[f.ID] = "Its summary didn't hold up when checked against the code."
+				ids[f.ID] = unsupported
 			}
 			ex.Remove(ids)
 			verify.Coverage(ex, files)
 			stats.removed += len(stats.flags)
-			stats.corrected = 0
 		} else {
-			if err := gate(ctx, "the second critic pass"); err != nil {
-				return Result{}, err
+			revised, nRevised, dropped := applyFixes(ex, stats.flags, fixes)
+			logf("revised %d claims and removed %d in %s", nRevised, dropped, time.Since(t2).Round(time.Second))
+			second := checkStats{}
+			if nRevised > 0 {
+				if err := gate(ctx, "the second critic pass"); err != nil {
+					return Result{}, err
+				}
+				// Unflagged claims are unchanged and already passed; only
+				// the rewritten ones need another look.
+				second, err = check(ctx, env, revised, files, func(c agent.ClaimRef) bool { return c.Revised })
+				if err != nil {
+					return Result{}, err
+				}
+				ids := map[string]string{}
+				for _, f := range second.flags {
+					ids[f.ID] = unsupported
+				}
+				revised.Remove(ids)
 			}
-			second, err := check(ctx, env, revised, files)
-			if err != nil {
-				return Result{}, err
-			}
-			ids := map[string]string{}
-			for _, f := range second.flags {
-				ids[f.ID] = "Its summary didn't hold up when checked against the code."
-			}
-			revised.Remove(ids)
 			verify.Coverage(revised, files)
-			stats.removed += second.removed + len(second.flags)
-			stats.corrected = max(len(stats.flags)-len(second.flags), 0)
+			failed := second.removed + len(second.flags)
+			stats.removed += dropped + failed
+			stats.corrected = max(nRevised-failed, 0)
 			ex = revised
 		}
 	}
@@ -427,8 +435,38 @@ type checkStats struct {
 	flags                      []agent.Flag
 }
 
-// check runs the code checks, then the critic, and returns the flagged claims.
-func check(ctx context.Context, env *agent.Env, ex *agent.Explanation, files []diff.File) (checkStats, error) {
+const unsupported = "Its summary didn't hold up when checked against the code."
+
+// applyFixes applies the writer's fixes to a copy of the draft. Flagged
+// claims the writer removed or skipped are dropped; fixes for unflagged
+// claims are ignored. Rewritten claims are marked Revised, for the second
+// critic pass. It returns how many claims were rewritten and dropped.
+func applyFixes(draft *agent.Explanation, flags []agent.Flag, fixes []agent.Fix) (out *agent.Explanation, revised, dropped int) {
+	byID := map[string]agent.Fix{}
+	for _, f := range fixes {
+		if _, dup := byID[f.ID]; !dup {
+			byID[f.ID] = f
+		}
+	}
+	out = draft.Clone()
+	remove := map[string]string{}
+	for _, fl := range flags {
+		f, ok := byID[fl.ID]
+		if !ok || f.Remove || strings.TrimSpace(f.Text) == "" || !out.Apply(f) {
+			remove[fl.ID] = unsupported
+			continue
+		}
+		revised++
+	}
+	out.Normalize()
+	out.Remove(remove)
+	return out, revised, len(remove)
+}
+
+// check runs the code checks, then the critic, and returns the flagged
+// claims. If only is set, the critic sees just the claims it selects; the
+// code checks always cover everything.
+func check(ctx context.Context, env *agent.Env, ex *agent.Explanation, files []diff.File, only func(agent.ClaimRef) bool) (checkStats, error) {
 	var st checkStats
 	paths := verify.CitedPaths(ex)
 	counts := verify.LineCounts{}
@@ -443,6 +481,9 @@ func check(ctx context.Context, env *agent.Env, ex *agent.Explanation, files []d
 	st.removed = r.Uncited
 
 	claims := ex.Claims()
+	if only != nil {
+		claims = slices.DeleteFunc(claims, func(c agent.ClaimRef) bool { return !only(c) })
+	}
 	var all []agent.Cite
 	for _, c := range claims {
 		all = append(all, c.Cites...)
@@ -529,24 +570,16 @@ func costOrUnknown(cfg Config, u agent.Usage) float64 {
 	return u.CostUSD()
 }
 
-// usableRevision rejects a revision that lost the TL;DR or more than half
-// of the draft's claims; revisions should only touch flagged claims.
-func usableRevision(draft, revised *agent.Explanation) error {
-	if strings.TrimSpace(revised.TLDR) == "" {
-		return errors.New("no TL;DR")
-	}
-	if d, r := len(draft.Claims()), len(revised.Claims()); r < d/2 {
-		return fmt.Errorf("kept %d of %d claims", r, d)
-	}
-	return nil
-}
-
 // throttle calls f at most once per interval; in between it reports the
-// last result.
+// last result. It is safe for concurrent use (parallel critic batches share
+// it): callers arriving while f runs wait for that result.
 func throttle(every time.Duration, f func(context.Context) error) func(context.Context) error {
+	var mu sync.Mutex
 	var last time.Time
 	var lastErr error
 	return func(ctx context.Context) error {
+		mu.Lock()
+		defer mu.Unlock()
 		if lastErr == nil && time.Since(last) < every {
 			return nil
 		}
