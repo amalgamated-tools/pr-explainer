@@ -1,8 +1,10 @@
 package agent
 
 import (
+	"encoding/json"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -171,6 +173,80 @@ func (e *Explanation) Remove(ids map[string]string) {
 		files = append(files, f)
 	}
 	e.Files = files
+}
+
+// Fix is the writer's correction to one flagged claim: new text and cites,
+// or removal.
+type Fix struct {
+	ID     string
+	Remove bool
+	Text   string
+	Status string // asked_vs_done only; "" keeps the current status
+	Cites  []Cite
+}
+
+// Apply rewrites one claim in place by ID and reports whether the ID exists.
+// It ignores f.Remove; use Remove for that.
+func (e *Explanation) Apply(f Fix) bool {
+	section, idxStr, ok := strings.Cut(strings.TrimSuffix(f.ID, "]"), "[")
+	if !ok {
+		return false
+	}
+	i, err := strconv.Atoi(idxStr)
+	if err != nil || i < 0 {
+		return false
+	}
+	claim := func(cs []Claim) bool {
+		if i >= len(cs) {
+			return false
+		}
+		cs[i].Text, cs[i].Cites = f.Text, f.Cites
+		return true
+	}
+	switch section {
+	case "needs_judgment":
+		return claim(e.NeedsJudgment)
+	case "changes.users":
+		return claim(e.Changes.Users)
+	case "changes.data":
+		return claim(e.Changes.Data)
+	case "changes.release":
+		return claim(e.Changes.Release)
+	case "unrequested":
+		return claim(e.Unrequested)
+	case "decisions":
+		return claim(e.Decisions)
+	case "asked_vs_done":
+		if i >= len(e.AskedVsDone) {
+			return false
+		}
+		a := &e.AskedVsDone[i]
+		a.Note, a.Cites = f.Text, f.Cites
+		if f.Status != "" {
+			a.Status = f.Status
+		}
+		return true
+	case "files":
+		if i >= len(e.Files) {
+			return false
+		}
+		e.Files[i].Summary, e.Files[i].Cites = f.Text, f.Cites
+		return true
+	}
+	return false
+}
+
+// Clone returns a deep copy.
+func (e *Explanation) Clone() *Explanation {
+	b, err := json.Marshal(e)
+	if err != nil {
+		panic(err) // plain structs of strings and ints always marshal
+	}
+	var out Explanation
+	if err := json.Unmarshal(b, &out); err != nil {
+		panic(err)
+	}
+	return &out
 }
 
 // Normalize applies defaults and caps the model may not respect.

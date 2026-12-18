@@ -137,7 +137,7 @@ func (in Input) prompt() string {
 // Explain runs the tool loop and returns the parsed explanation.
 func (e *Env) Explain(ctx context.Context, in Input) (*Explanation, error) {
 	var w Wire
-	if err := e.loop(ctx, explainPrompt, in.prompt(), anthropic.BetaOutputConfigEffortHigh, e.MaxTurns, &w); err != nil {
+	if err := e.loop(ctx, explainPrompt, in.prompt(), Schema(), anthropic.BetaOutputConfigEffortHigh, e.MaxTurns, &w); err != nil {
 		return nil, err
 	}
 	ex := w.ToExplanation()
@@ -153,27 +153,63 @@ type Flag struct {
 	Evidence string
 }
 
-// Revise asks the writer to fix flagged claims and returns the full revised
-// explanation.
-func (e *Env) Revise(ctx context.Context, ex *Explanation, flags []Flag) (*Explanation, error) {
-	cur, _ := json.MarshalIndent(ex.ToWire(), "", "  ")
+// fixSchema is the revise pass's output: one entry per flagged claim, so the
+// writer only regenerates what the critic flagged.
+func fixSchema() map[string]any {
+	str := map[string]any{"type": "string"}
+	return obj(map[string]any{"fixes": arr(obj(map[string]any{
+		"id":     str,
+		"remove": map[string]any{"type": "boolean"},
+		"text":   str,
+		"status": str,
+		"cites":  map[string]any{"type": "array", "items": str},
+	}))})
+}
+
+// Revise asks the writer to fix the flagged claims and returns one Fix per
+// claim it handled. The caller applies them to a copy of the draft.
+func (e *Env) Revise(ctx context.Context, ex *Explanation, flags []Flag) ([]Fix, error) {
 	var b strings.Builder
-	fmt.Fprintf(&b, "<explanation>\n%s\n</explanation>\n\nFlagged claims:\n", cur)
+	fmt.Fprintf(&b, "<explanation>\nTL;DR: %s\nBefore: %s\nAfter: %s\n\n", ex.TLDR, ex.Flow.Before, ex.Flow.After)
+	for _, c := range ex.Claims() {
+		cites := make([]string, len(c.Cites))
+		for i, ct := range c.Cites {
+			cites[i] = FormatCite(ct)
+		}
+		fmt.Fprintf(&b, "%s: %s [%s]\n", c.ID, c.Text, strings.Join(cites, ", "))
+	}
+	b.WriteString("</explanation>\n\nFlagged claims:\n")
 	for _, f := range flags {
 		fmt.Fprintf(&b, "\n## %s\nClaim: %s\nChecker: %s\nCited lines:\n%s\n", f.ID, f.Text, f.Reason, f.Evidence)
 	}
-	var w Wire
-	if err := e.loop(ctx, revisePrompt, b.String(), anthropic.BetaOutputConfigEffortMedium, 8, &w); err != nil {
+	var out struct {
+		Fixes []struct {
+			ID     string   `json:"id"`
+			Remove bool     `json:"remove"`
+			Text   string   `json:"text"`
+			Status string   `json:"status"`
+			Cites  []string `json:"cites"`
+		} `json:"fixes"`
+	}
+	if err := e.loop(ctx, revisePrompt, b.String(), fixSchema(), anthropic.BetaOutputConfigEffortMedium, 8, &out); err != nil {
 		return nil, err
 	}
-	out := w.ToExplanation()
-	out.Normalize()
-	return out, nil
+	fixes := make([]Fix, 0, len(out.Fixes))
+	for _, f := range out.Fixes {
+		fx := Fix{ID: strings.TrimSpace(f.ID), Remove: f.Remove, Text: f.Text, Status: f.Status}
+		for _, s := range f.Cites {
+			if c, ok := ParseCite(s); ok {
+				fx.Cites = append(fx.Cites, c)
+			}
+		}
+		fixes = append(fixes, fx)
+	}
+	return fixes, nil
 }
 
-func (e *Env) loop(ctx context.Context, system, user string, effort anthropic.BetaOutputConfigEffort, maxTurns int, dst any) error {
+func (e *Env) loop(ctx context.Context, system, user string, schema map[string]any, effort anthropic.BetaOutputConfigEffort, maxTurns int, dst any) error {
 	if r := e.route(e.WriterModel); r != routeMessages {
-		return e.oaLoop(ctx, e.WriterModel, r, system, user, Schema(), true, maxTurns, string(effort), dst)
+		return e.oaLoop(ctx, e.WriterModel, r, system, user, schema, true, maxTurns, string(effort), dst)
 	}
 	tools := toolDefs()
 	adaptive := anthropic.BetaThinkingConfigAdaptiveParam{}
@@ -185,7 +221,7 @@ func (e *Env) loop(ctx context.Context, system, user string, effort anthropic.Be
 		Thinking:  anthropic.BetaThinkingConfigParamUnion{OfAdaptive: &adaptive},
 		OutputConfig: anthropic.BetaOutputConfigParam{
 			Effort: effort,
-			Format: anthropic.BetaJSONOutputFormatParam{Schema: Schema()},
+			Format: anthropic.BetaJSONOutputFormatParam{Schema: schema},
 		},
 		// Automatic breakpoint on the last block, so each turn reuses the
 		// cached prefix of the growing conversation.
@@ -259,7 +295,7 @@ func (e *Env) loop(ctx context.Context, system, user string, effort anthropic.Be
 		e.mu.Unlock()
 
 		if turn >= maxTurns {
-			results = append(results, anthropic.NewBetaTextBlock("Tool budget used up. Reply now with the final JSON explanation using what you have; drop claims you couldn't verify."))
+			results = append(results, anthropic.NewBetaTextBlock(budgetMsg))
 			params.ToolChoice = anthropic.BetaToolChoiceUnionParam{OfNone: &anthropic.BetaToolChoiceNoneParam{}}
 		}
 		params.Messages = append(params.Messages, anthropic.NewBetaUserMessage(results...))
@@ -295,11 +331,57 @@ type Verdict struct {
 	Reason    string `json:"reason"`
 }
 
+const (
+	criticBatchSize   = 12 // claims per critic call
+	criticParallelism = 6  // critic calls in flight at once
+)
+
 // Critique asks the critic model to check each claim against its lines.
+// Claims are judged independently, so they go out in parallel batches.
 func (e *Env) Critique(ctx context.Context, items []CriticItem) ([]Verdict, error) {
-	if len(items) == 0 {
-		return nil, nil
+	bs := batches(items, criticBatchSize)
+	results := make([][]Verdict, len(bs))
+	errs := make([]error, len(bs))
+	sem := make(chan struct{}, criticParallelism)
+	var wg sync.WaitGroup
+	for i, b := range bs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			results[i], errs[i] = e.critiqueBatch(ctx, b)
+		}()
 	}
+	wg.Wait()
+	if err := errors.Join(errs...); err != nil {
+		return nil, err
+	}
+	var out []Verdict
+	for _, r := range results {
+		out = append(out, r...)
+	}
+	return out, nil
+}
+
+// batches splits items into the fewest groups of at most size, as even as
+// possible.
+func batches[T any](items []T, size int) [][]T {
+	if len(items) == 0 {
+		return nil
+	}
+	n := (len(items) + size - 1) / size
+	per := (len(items) + n - 1) / n
+	var out [][]T
+	for len(items) > 0 {
+		k := min(per, len(items))
+		out = append(out, items[:k])
+		items = items[k:]
+	}
+	return out
+}
+
+func (e *Env) critiqueBatch(ctx context.Context, items []CriticItem) ([]Verdict, error) {
 	var b strings.Builder
 	for _, it := range items {
 		fmt.Fprintf(&b, "## %s\nClaim: %s\nCited lines:\n%s\n\n", it.ID, it.Text, it.Evidence)
