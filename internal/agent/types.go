@@ -20,6 +20,9 @@ type Cite struct {
 type Claim struct {
 	Text  string `json:"text"`
 	Cites []Cite `json:"cites"`
+	// Revised marks a claim rewritten by the revise pass; it travels with
+	// the claim through removals, which shift positional IDs.
+	Revised bool `json:"revised,omitempty"`
 }
 
 type AskedItem struct {
@@ -28,12 +31,14 @@ type AskedItem struct {
 	Status      string `json:"status"` // done, partial, not_done, unverifiable
 	Note        string `json:"note"`
 	Cites       []Cite `json:"cites"`
+	Revised     bool   `json:"revised,omitempty"`
 }
 
 type FileNote struct {
 	Path    string `json:"path"`
 	Summary string `json:"summary"`
 	Cites   []Cite `json:"cites"`
+	Revised bool   `json:"revised,omitempty"`
 }
 
 type NotExplained struct {
@@ -73,6 +78,7 @@ type ClaimRef struct {
 	// Required: claims that must keep at least one valid cite to survive.
 	// Asked-vs-done items marked not_done/unverifiable may legitimately have none.
 	Required bool
+	Revised  bool
 }
 
 // Claims lists every cited statement in the explanation.
@@ -80,7 +86,7 @@ func (e *Explanation) Claims() []ClaimRef {
 	var out []ClaimRef
 	add := func(section string, cs []Claim) {
 		for i, c := range cs {
-			out = append(out, ClaimRef{ID: fmt.Sprintf("%s[%d]", section, i), Text: c.Text, Cites: c.Cites, Required: true})
+			out = append(out, ClaimRef{ID: fmt.Sprintf("%s[%d]", section, i), Text: c.Text, Cites: c.Cites, Required: true, Revised: c.Revised})
 		}
 	}
 	add("needs_judgment", e.NeedsJudgment)
@@ -92,10 +98,10 @@ func (e *Explanation) Claims() []ClaimRef {
 	for i, a := range e.AskedVsDone {
 		text := fmt.Sprintf("Requirement (from %s): %q — status: %s. %s", a.Source, a.Requirement, a.Status, a.Note)
 		req := a.Status == "done" || a.Status == "partial"
-		out = append(out, ClaimRef{ID: fmt.Sprintf("asked_vs_done[%d]", i), Text: text, Cites: a.Cites, Required: req})
+		out = append(out, ClaimRef{ID: fmt.Sprintf("asked_vs_done[%d]", i), Text: text, Cites: a.Cites, Required: req, Revised: a.Revised})
 	}
 	for i, f := range e.Files {
-		out = append(out, ClaimRef{ID: fmt.Sprintf("files[%d]", i), Text: f.Path + ": " + f.Summary, Cites: f.Cites, Required: true})
+		out = append(out, ClaimRef{ID: fmt.Sprintf("files[%d]", i), Text: f.Path + ": " + f.Summary, Cites: f.Cites, Required: true, Revised: f.Revised})
 	}
 	return out
 }
@@ -185,8 +191,8 @@ type Fix struct {
 	Cites  []Cite
 }
 
-// Apply rewrites one claim in place by ID and reports whether the ID exists.
-// It ignores f.Remove; use Remove for that.
+// Apply rewrites one claim in place by ID, marks it Revised, and reports
+// whether the ID exists. It ignores f.Remove; use Remove for that.
 func (e *Explanation) Apply(f Fix) bool {
 	section, idxStr, ok := strings.Cut(strings.TrimSuffix(f.ID, "]"), "[")
 	if !ok {
@@ -200,7 +206,7 @@ func (e *Explanation) Apply(f Fix) bool {
 		if i >= len(cs) {
 			return false
 		}
-		cs[i].Text, cs[i].Cites = f.Text, f.Cites
+		cs[i].Text, cs[i].Cites, cs[i].Revised = f.Text, f.Cites, true
 		return true
 	}
 	switch section {
@@ -221,7 +227,7 @@ func (e *Explanation) Apply(f Fix) bool {
 			return false
 		}
 		a := &e.AskedVsDone[i]
-		a.Note, a.Cites = f.Text, f.Cites
+		a.Note, a.Cites, a.Revised = f.Text, f.Cites, true
 		if f.Status != "" {
 			a.Status = f.Status
 		}
@@ -230,7 +236,7 @@ func (e *Explanation) Apply(f Fix) bool {
 		if i >= len(e.Files) {
 			return false
 		}
-		e.Files[i].Summary, e.Files[i].Cites = f.Text, f.Cites
+		e.Files[i].Summary, e.Files[i].Cites, e.Files[i].Revised = f.Text, f.Cites, true
 		return true
 	}
 	return false

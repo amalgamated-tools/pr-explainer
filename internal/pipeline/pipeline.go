@@ -14,6 +14,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/anthropics/anthropic-sdk-go/v2"
@@ -377,16 +378,16 @@ func run(ctx context.Context, cfg Config, req Request, envOut **agent.Env) (Resu
 			verify.Coverage(ex, files)
 			stats.removed += len(stats.flags)
 		} else {
-			revised, recheck, dropped := applyFixes(ex, stats.flags, fixes)
-			logf("revised %d claims and removed %d in %s", len(recheck), dropped, time.Since(t2).Round(time.Second))
+			revised, nRevised, dropped := applyFixes(ex, stats.flags, fixes)
+			logf("revised %d claims and removed %d in %s", nRevised, dropped, time.Since(t2).Round(time.Second))
 			second := checkStats{}
-			if len(recheck) > 0 {
+			if nRevised > 0 {
 				if err := gate(ctx, "the second critic pass"); err != nil {
 					return Result{}, err
 				}
 				// Unflagged claims are unchanged and already passed; only
 				// the rewritten ones need another look.
-				second, err = check(ctx, env, revised, files, func(c agent.ClaimRef) bool { return recheck[c.Text] })
+				second, err = check(ctx, env, revised, files, func(c agent.ClaimRef) bool { return c.Revised })
 				if err != nil {
 					return Result{}, err
 				}
@@ -399,7 +400,7 @@ func run(ctx context.Context, cfg Config, req Request, envOut **agent.Env) (Resu
 			verify.Coverage(revised, files)
 			failed := second.removed + len(second.flags)
 			stats.removed += dropped + failed
-			stats.corrected = max(len(recheck)-failed, 0)
+			stats.corrected = max(nRevised-failed, 0)
 			ex = revised
 		}
 	}
@@ -438,36 +439,28 @@ const unsupported = "Its summary didn't hold up when checked against the code."
 
 // applyFixes applies the writer's fixes to a copy of the draft. Flagged
 // claims the writer removed or skipped are dropped; fixes for unflagged
-// claims are ignored. It returns the texts of the rewritten claims (for the
-// second critic pass) and how many flagged claims were dropped.
-func applyFixes(draft *agent.Explanation, flags []agent.Flag, fixes []agent.Fix) (*agent.Explanation, map[string]bool, int) {
+// claims are ignored. Rewritten claims are marked Revised, for the second
+// critic pass. It returns how many claims were rewritten and dropped.
+func applyFixes(draft *agent.Explanation, flags []agent.Flag, fixes []agent.Fix) (out *agent.Explanation, revised, dropped int) {
 	byID := map[string]agent.Fix{}
 	for _, f := range fixes {
 		if _, dup := byID[f.ID]; !dup {
 			byID[f.ID] = f
 		}
 	}
-	out := draft.Clone()
+	out = draft.Clone()
 	remove := map[string]string{}
-	fixed := map[string]bool{}
 	for _, fl := range flags {
 		f, ok := byID[fl.ID]
 		if !ok || f.Remove || strings.TrimSpace(f.Text) == "" || !out.Apply(f) {
 			remove[fl.ID] = unsupported
 			continue
 		}
-		fixed[fl.ID] = true
+		revised++
 	}
 	out.Normalize()
-	// Key rewritten claims by text: removals below shift the positional IDs.
-	recheck := map[string]bool{}
-	for _, c := range out.Claims() {
-		if fixed[c.ID] {
-			recheck[c.Text] = true
-		}
-	}
 	out.Remove(remove)
-	return out, recheck, len(remove)
+	return out, revised, len(remove)
 }
 
 // check runs the code checks, then the critic, and returns the flagged
@@ -578,11 +571,15 @@ func costOrUnknown(cfg Config, u agent.Usage) float64 {
 }
 
 // throttle calls f at most once per interval; in between it reports the
-// last result.
+// last result. It is safe for concurrent use (parallel critic batches share
+// it): callers arriving while f runs wait for that result.
 func throttle(every time.Duration, f func(context.Context) error) func(context.Context) error {
+	var mu sync.Mutex
 	var last time.Time
 	var lastErr error
 	return func(ctx context.Context) error {
+		mu.Lock()
+		defer mu.Unlock()
 		if lastErr == nil && time.Since(last) < every {
 			return nil
 		}

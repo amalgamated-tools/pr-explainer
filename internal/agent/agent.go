@@ -28,7 +28,7 @@ var (
 
 // PromptVersion is mixed into the reuse-cache hash; bump it when prompts or
 // the pipeline change in ways that should re-explain old PRs.
-const PromptVersion = "v2"
+const PromptVersion = "v3"
 
 type Env struct {
 	Client      anthropic.Client
