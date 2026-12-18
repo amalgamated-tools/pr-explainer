@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -29,8 +30,8 @@ func TestExport(t *testing.T) {
 		mu.Unlock()
 	}))
 	defer srv.Close()
+	clearOTelEnv(t)
 	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", srv.URL)
-	t.Setenv("OTEL_SERVICE_NAME", "")
 	defer slog.SetDefault(slog.Default())
 	defer log.SetOutput(log.Writer())
 
@@ -66,7 +67,20 @@ func TestExport(t *testing.T) {
 	}
 }
 
+// clearOTelEnv unsets every inherited OTEL_* variable for the test, so a
+// developer's real endpoints, headers or disable flags can't redirect or
+// block the test's telemetry.
+func clearOTelEnv(t *testing.T) {
+	for _, kv := range os.Environ() {
+		if k, _, _ := strings.Cut(kv, "="); strings.HasPrefix(k, "OTEL_") {
+			t.Setenv(k, "") // restores the old value when the test ends
+			os.Unsetenv(k)
+		}
+	}
+}
+
 func TestDisabled(t *testing.T) {
+	clearOTelEnv(t)
 	for _, env := range []map[string]string{
 		{},
 		{"OTEL_EXPORTER_OTLP_ENDPOINT": "http://x", "OTEL_SDK_DISABLED": "true"},
