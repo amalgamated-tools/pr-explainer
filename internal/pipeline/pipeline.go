@@ -26,6 +26,7 @@ import (
 	"github.com/amalgamated-tools/pr-explainer/internal/gh"
 	rnd "github.com/amalgamated-tools/pr-explainer/internal/render"
 	"github.com/amalgamated-tools/pr-explainer/internal/sandbox"
+	"github.com/amalgamated-tools/pr-explainer/internal/telemetry"
 	"github.com/amalgamated-tools/pr-explainer/internal/verify"
 )
 
@@ -149,6 +150,8 @@ type Result struct {
 	SHA      string  `json:"sha,omitempty"`
 	CostUSD  float64 `json:"cost_usd,omitempty"`
 	Markdown string  `json:"-"`
+	// Usage is the run's model usage, for metrics; nil if no model ran.
+	Usage *agent.Usage `json:"-"`
 }
 
 // stop ends a run early without it counting as a failure.
@@ -161,9 +164,12 @@ func (s *stop) Error() string { return s.status + ": " + s.reason }
 func Run(ctx context.Context, cfg Config, req Request) (Result, error) {
 	var env *agent.Env
 	res, err := run(ctx, cfg, req, &env)
+	if env != nil {
+		res.Usage = &env.Usage
+	}
 	var s *stop
 	if errors.As(err, &s) {
-		r := Result{Status: s.status, Reason: s.reason, SHA: req.SHA}
+		r := Result{Status: s.status, Reason: s.reason, SHA: req.SHA, Usage: res.Usage}
 		if env != nil {
 			r.CostUSD = env.Usage.CostUSD()
 		}
@@ -215,11 +221,14 @@ func run(ctx context.Context, cfg Config, req Request, envOut **agent.Env) (Resu
 	}
 	if wait > 0 && req.SHA != "" {
 		logf("waiting %s for more pushes", wait)
+		done := telemetry.Step(ctx, req.Repo, "wait")
+		defer done() // records error and stop paths; a no-op after done() below
 		select {
 		case <-time.After(wait):
 		case <-ctx.Done():
 			return Result{}, ctx.Err()
 		}
+		done()
 	}
 	pr, err := repo.PR(ctx, req.Number)
 	if err != nil {
@@ -271,6 +280,8 @@ func run(ctx context.Context, cfg Config, req Request, envOut **agent.Env) (Resu
 	if err := gate(ctx, "downloading"); err != nil {
 		return Result{}, err
 	}
+	done := telemetry.Step(ctx, req.Repo, "download")
+	defer done() // records error and stop paths; a no-op after done() below
 	base := pr.GetBase().GetSHA()
 	mergeBase, err := repo.MergeBase(ctx, base, head)
 	if err != nil || mergeBase == "" {
@@ -304,11 +315,15 @@ func run(ctx context.Context, cfg Config, req Request, envOut **agent.Env) (Resu
 		}
 	}
 
+	done()
+
 	// 4. Sandbox + agent.
 	if err := gate(ctx, "creating the sandbox"); err != nil {
 		return Result{}, err
 	}
 	t0 := time.Now()
+	done = telemetry.Step(ctx, req.Repo, "sandbox")
+	defer done() // records error and stop paths; a no-op after done() below
 	name := fmt.Sprintf("pr-explainer-%s-%d", strings.ReplaceAll(req.Repo, "/", "-"), req.Number)
 	if len(name) > 64 { // API limit
 		name = name[:64]
@@ -328,6 +343,7 @@ func run(ctx context.Context, cfg Config, req Request, envOut **agent.Env) (Resu
 		}
 	}
 	logf("sandbox %s ready in %s", box.ID, time.Since(t0).Round(time.Second))
+	done()
 
 	env := &agent.Env{
 		Client: cfg.Anthropic, WriterModel: cfg.WriterModel, CriticModel: cfg.CriticModel,
@@ -341,27 +357,36 @@ func run(ctx context.Context, cfg Config, req Request, envOut **agent.Env) (Resu
 		AnnotatedDiff: diff.Annotate(files, 30_000),
 	}
 	logf("explaining with %s", cfg.WriterModel)
+	done = telemetry.Step(ctx, req.Repo, "write")
+	defer done() // records error and stop paths; a no-op after done() below
 	ex, err := env.Explain(ctx, in)
 	if err != nil {
 		return Result{}, fmt.Errorf("explain: %w", err)
 	}
+	done()
 
 	// 5. Verify: code checks, critic, one revision, critic again.
 	if err := gate(ctx, "the critic"); err != nil {
 		return Result{}, err
 	}
 	t1 := time.Now()
+	done = telemetry.Step(ctx, req.Repo, "critic")
+	defer done() // records error and stop paths; a no-op after done() below
 	stats, err := check(ctx, env, ex, files, nil)
 	if err != nil {
 		return Result{}, err
 	}
+	done()
 	if len(stats.flags) > 0 {
 		logf("critic flagged %d of %d claims in %s; revising", len(stats.flags), stats.claims, time.Since(t1).Round(time.Second))
 		if err := gate(ctx, "revising"); err != nil {
 			return Result{}, err
 		}
 		t2 := time.Now()
+		done = telemetry.Step(ctx, req.Repo, "revise")
+		defer done() // records error and stop paths; a no-op after done() below
 		fixes, err := env.Revise(ctx, ex, stats.flags)
+		done()
 		var s *stop
 		if errors.As(err, &s) {
 			return Result{}, err
@@ -387,10 +412,13 @@ func run(ctx context.Context, cfg Config, req Request, envOut **agent.Env) (Resu
 				}
 				// Unflagged claims are unchanged and already passed; only
 				// the rewritten ones need another look.
+				done = telemetry.Step(ctx, req.Repo, "critic_recheck")
+				defer done() // records error and stop paths; a no-op after done() below
 				second, err = check(ctx, env, revised, files, func(c agent.ClaimRef) bool { return c.Revised })
 				if err != nil {
 					return Result{}, err
 				}
+				done()
 				ids := map[string]string{}
 				for _, f := range second.flags {
 					ids[f.ID] = unsupported
@@ -405,6 +433,7 @@ func run(ctx context.Context, cfg Config, req Request, envOut **agent.Env) (Resu
 		}
 	}
 	logf("checked %d claims: %d corrected, %d removed", stats.claims, stats.corrected, stats.removed)
+	telemetry.Claims(ctx, req.Repo, stats.claims, len(stats.flags), stats.corrected, stats.removed)
 
 	// 6. Publish.
 	md := rnd.Comment(ex, rnd.Meta{
@@ -421,10 +450,13 @@ func run(ctx context.Context, cfg Config, req Request, envOut **agent.Env) (Resu
 		if err := gate(ctx, "posting"); err != nil {
 			return Result{}, err
 		}
+		done = telemetry.Step(ctx, req.Repo, "post")
+		defer done() // records error and stop paths; a no-op after done() below
 		existing, _ = repo.FindComment(ctx, req.Number)
 		if err := repo.UpsertComment(ctx, req.Number, existing, md); err != nil {
 			return Result{}, fmt.Errorf("post comment: %w", err)
 		}
+		done()
 		res.Status = "posted"
 	}
 	return res, nil

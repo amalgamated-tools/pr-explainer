@@ -89,6 +89,16 @@ In `.env`, for the workflow, put the PEM on one line with literal `\n` between l
 
 Bump `agent.PromptVersion` after changing prompts; that changes the diff hash, so old PRs get re-explained.
 
+**OpenTelemetry.** Set `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` and/or `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` (full URLs, OTLP over HTTP), or `OTEL_EXPORTER_OTLP_ENDPOINT` for both, to export metrics and logs from the webhook and the workflow. Logs always go to stderr as well, which Render shows in its log viewer. Nothing is exported when no endpoint is set; `OTEL_SDK_DISABLED=true` or `OTEL_{METRICS,LOGS}_EXPORTER=none` turns export off. Other standard variables (`OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_EXPORTER_OTLP_HEADERS`, timeouts) work as usual; the default service names are `pr-explainer-workflow` and `pr-explainer-webhook`. The workflow flushes at the end of every task run. Metrics, all labeled by `repo`:
+
+| Metric | Labels |
+|---|---|
+| `prexplainer.runs`, `prexplainer.run.duration` (s) | `status`: posted, printed, reused, superseded, skipped, failed |
+| `prexplainer.step.duration` (s) | `step`: wait, download, sandbox, write, critic, revise, critic_recheck, post |
+| `prexplainer.claims` | `outcome`: checked, flagged, corrected, removed |
+| `prexplainer.cost` (USD estimate), `prexplainer.tokens`, `prexplainer.tool_calls` | `tokens` also has `model` and `type` |
+| `prexplainer.webhook.events` | `action`, `outcome`: started, start_failed, bot, closed, ignored |
+
 ## Known limits
 - The Go workflow SDK has no durable sleep, so the wait is a plain sleep inside the task (up to 5 minutes of task compute per push).
 - Before every step (and at most every 20 s inside the model loops) a run re-reads the PR and stops if it was closed, merged or pushed to again. On close the webhook service also clears the "updating" banner. Bot-authored PRs are dropped by the webhook service before a task starts.
