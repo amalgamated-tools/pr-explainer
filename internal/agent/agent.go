@@ -350,6 +350,10 @@ func (e *Env) Critique(ctx context.Context, items []CriticItem) ([]Verdict, erro
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
+			if err := e.check(ctx); err != nil {
+				errs[i] = err
+				return
+			}
 			results[i], errs[i] = e.critiqueBatch(ctx, b)
 		}()
 	}
