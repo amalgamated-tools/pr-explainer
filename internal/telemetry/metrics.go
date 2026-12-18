@@ -2,6 +2,7 @@ package telemetry
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -50,13 +51,18 @@ func must[T any](v T, err error) T {
 
 func repoAttr(repo string) attribute.KeyValue { return attribute.String("repo", repo) }
 
-// Step records how long a pipeline step took. Use it as
-// defer telemetry.Step(ctx, repo, "sandbox")().
+// Step starts timing a pipeline step and returns the function that records
+// it. Only the first call records, so callers can both call it when the step
+// succeeds and defer it to cover error and early-stop returns.
 func Step(ctx context.Context, repo, step string) func() {
 	t0 := time.Now()
+	var once sync.Once
 	return func() {
-		stepDuration.Record(ctx, time.Since(t0).Seconds(),
-			metric.WithAttributes(repoAttr(repo), attribute.String("step", step)))
+		once.Do(func() {
+			// A cancelled run still gets its sample recorded.
+			stepDuration.Record(context.WithoutCancel(ctx), time.Since(t0).Seconds(),
+				metric.WithAttributes(repoAttr(repo), attribute.String("step", step)))
+		})
 	}
 }
 

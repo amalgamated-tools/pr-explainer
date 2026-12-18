@@ -89,7 +89,7 @@ In `.env`, for the workflow, put the PEM on one line with literal `\n` between l
 
 Bump `agent.PromptVersion` after changing prompts; that changes the diff hash, so old PRs get re-explained.
 
-**OpenTelemetry.** Set `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` and/or `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` (full URLs, OTLP over HTTP), or `OTEL_EXPORTER_OTLP_ENDPOINT` for both, to export metrics and logs from the webhook and the workflow. Logs always go to stdout as well. Nothing is exported when no endpoint is set; `OTEL_SDK_DISABLED=true` or `OTEL_{METRICS,LOGS}_EXPORTER=none` turns export off. Other standard variables (`OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_EXPORTER_OTLP_HEADERS`, timeouts) work as usual; the default service names are `pr-explainer-workflow` and `pr-explainer-webhook`. The workflow flushes at the end of every task run. Metrics, all labeled by `repo`:
+**OpenTelemetry.** Set `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` and/or `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` (full URLs, OTLP over HTTP), or `OTEL_EXPORTER_OTLP_ENDPOINT` for both, to export metrics and logs from the webhook and the workflow. Logs always go to stderr as well, which Render shows in its log viewer. Nothing is exported when no endpoint is set; `OTEL_SDK_DISABLED=true` or `OTEL_{METRICS,LOGS}_EXPORTER=none` turns export off. Other standard variables (`OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_EXPORTER_OTLP_HEADERS`, timeouts) work as usual; the default service names are `pr-explainer-workflow` and `pr-explainer-webhook`. The workflow flushes at the end of every task run. Metrics, all labeled by `repo`:
 
 | Metric | Labels |
 |---|---|

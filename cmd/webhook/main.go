@@ -58,18 +58,26 @@ func main() {
 	addr := ":" + envOr("PORT", "10000")
 	log.Printf("listening on %s, starting %s", addr, s.slug)
 	srv := &http.Server{Addr: addr, Handler: mux}
+	drained := make(chan struct{})
 	go func() {
-		// Render sends SIGTERM before stopping an instance: flush then.
+		// Render sends SIGTERM before stopping an instance. Let in-flight
+		// webhooks finish, then the deferred Shutdown flushes telemetry.
+		defer close(drained)
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, syscall.SIGTERM, os.Interrupt)
 		<-sig
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		srv.Shutdown(ctx)
+		if err := srv.Shutdown(ctx); err != nil {
+			log.Printf("shutdown: %v", err)
+		}
 	}()
 	if err := srv.ListenAndServe(); err != http.ErrServerClosed {
 		log.Fatal(err)
 	}
+	// ListenAndServe returns as soon as the listener closes; wait for the
+	// handlers still running.
+	<-drained
 }
 
 func (s *server) webhook(w http.ResponseWriter, r *http.Request) {

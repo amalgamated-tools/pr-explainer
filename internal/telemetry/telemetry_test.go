@@ -15,6 +15,10 @@ import (
 
 // TestExport checks that, with an endpoint set, Flush sends metrics and
 // logs, including lines written through the standard log package.
+//
+// Keep this the only test that calls Setup with metrics on: the package's
+// instruments come from the global meter, which binds to the first provider
+// a process sets.
 func TestExport(t *testing.T) {
 	var mu sync.Mutex
 	got := map[string]string{}
@@ -38,6 +42,9 @@ func TestExport(t *testing.T) {
 	defer p.Shutdown(ctx)
 	Run(ctx, "o/r", "posted", 3*time.Second)
 	Claims(ctx, "o/r", 10, 2, 1, 1)
+	done := Step(ctx, "o/r", "write")
+	done()
+	done() // the pipeline also defers it; the second call is a no-op
 	log.Printf("hello from log %d", 42)
 	slog.Info("hello from slog", "pr", 7)
 	if err := p.Flush(ctx); err != nil {
@@ -48,7 +55,7 @@ func TestExport(t *testing.T) {
 	defer mu.Unlock()
 	// Bodies are protobuf; names and strings appear verbatim.
 	for path, want := range map[string][]string{
-		"/v1/metrics": {"prexplainer.runs", "prexplainer.claims", "pr-explainer-test", "posted"},
+		"/v1/metrics": {"prexplainer.runs", "prexplainer.claims", "prexplainer.step.duration", "pr-explainer-test", "posted"},
 		"/v1/logs":    {"hello from log 42", "hello from slog", "pr-explainer-test"},
 	} {
 		for _, w := range want {

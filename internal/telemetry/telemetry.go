@@ -20,6 +20,7 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+	"sync"
 
 	"go.opentelemetry.io/contrib/bridges/otelslog"
 	"go.opentelemetry.io/otel"
@@ -96,26 +97,29 @@ func Setup(ctx context.Context, service string) (*Providers, error) {
 // Flush exports everything recorded so far. Workflow tasks call it at the end
 // of each run, because the process can be stopped without a clean exit.
 func (p *Providers) Flush(ctx context.Context) error {
-	var errs []error
-	if p.meter != nil {
-		errs = append(errs, p.meter.ForceFlush(ctx))
-	}
-	if p.logger != nil {
-		errs = append(errs, p.logger.ForceFlush(ctx))
-	}
-	return errors.Join(errs...)
+	return p.both(ctx, (*sdkmetric.MeterProvider).ForceFlush, (*sdklog.LoggerProvider).ForceFlush)
 }
 
 // Shutdown flushes and stops the providers.
 func (p *Providers) Shutdown(ctx context.Context) error {
-	var errs []error
+	return p.both(ctx, (*sdkmetric.MeterProvider).Shutdown, (*sdklog.LoggerProvider).Shutdown)
+}
+
+// both runs the metric and log operations at the same time, so a slow or
+// unreachable endpoint for one signal can't use up the other's deadline.
+func (p *Providers) both(ctx context.Context,
+	m func(*sdkmetric.MeterProvider, context.Context) error,
+	l func(*sdklog.LoggerProvider, context.Context) error) error {
+	var wg sync.WaitGroup
+	var merr, lerr error
 	if p.meter != nil {
-		errs = append(errs, p.meter.Shutdown(ctx))
+		wg.Go(func() { merr = m(p.meter, ctx) })
 	}
 	if p.logger != nil {
-		errs = append(errs, p.logger.Shutdown(ctx))
+		wg.Go(func() { lerr = l(p.logger, ctx) })
 	}
-	return errors.Join(errs...)
+	wg.Wait()
+	return errors.Join(merr, lerr)
 }
 
 // enabled reports whether OTLP export is configured for a signal
